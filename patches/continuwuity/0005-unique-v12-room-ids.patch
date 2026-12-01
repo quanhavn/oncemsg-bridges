@@ -1,0 +1,138 @@
+Never hand out a v12 room ID that is already taken.
+
+From room version 12 the room ID is the hash of the m.room.create event.
+createRoom built and stored that event under a lock on a random temporary
+ID, without checking that the resulting room ID was unused. The create
+event only holds the creator, the room version and the creation content,
+so the same user creating two rooms with the same creation content in the
+same millisecond (a bridge creating portals in parallel, a seeding script)
+got the same room ID: the second request re-stored the create event and
+built its room on top of the first one. Seen as createRoom 403 "Event is
+not authorized" (the creator's own membership vanished from under it), and
+as different createRoom calls returning the same room, merging two chats.
+In a test, 5 bursts of 100 parallel createRoom calls by one user gave 464
+successes but only 38 distinct rooms, and 36 403s.
+
+Fix: work the create event out first, try to lock its room ID and check
+that it has no short room ID yet; only then store it (the lock is held
+until it is stored, which also creates the short room ID). If the ID is
+taken, retry 1-16 ms later (random, so requests that collided do not
+all collide again on the next millisecond). A request that fixed the timestamp
+(`origin_server_ts`) or the room ID (`room_id`) gets M_ROOM_IN_USE instead.
+v11 and older room IDs are random and are not affected.
+
+diff --git a/src/api/client/room/create.rs b/src/api/client/room/create.rs
+index 6323f3494..8e71846dc 100644
+--- a/src/api/client/room/create.rs
++++ b/src/api/client/room/create.rs
+@@ -10,7 +10,7 @@
+ use futures::FutureExt;
+ use ruma::{
+ 	CanonicalJsonObject, CanonicalJsonValue, Int, MilliSecondsSinceUnixEpoch, OwnedRoomAliasId,
+-	OwnedUserId, RoomAliasId, RoomId, RoomVersionId, UserId,
++	OwnedUserId, RoomAliasId, RoomId, RoomVersionId, UInt, UserId,
+ 	api::{
+ 		client::room::{self, create_room},
+ 		error::ErrorKind::Forbidden,
+@@ -272,23 +272,84 @@ pub(crate) async fn create_room_route(
+ 			.map(MilliSecondsSinceUnixEpoch)
+ 	};
+ 
+-	let create_event_id = services
+-		.rooms
+-		.timeline
+-		.build_and_append_pdu(
+-			PartialPdu {
+-				event_type: TimelineEventType::RoomCreate,
+-				content: to_raw_value(&create_content)?,
+-				state_key: Some(StateKey::new()),
+-				timestamp: custom_origin_server_ts,
+-				..Default::default()
+-			},
+-			sender_user,
+-			tmp_id,
+-			&state_lock,
+-		)
+-		.boxed()
+-		.await?;
++	let create_content_raw = to_raw_value(&create_content)?;
++	let create_pdu = |timestamp| PartialPdu {
++		event_type: TimelineEventType::RoomCreate,
++		content: create_content_raw.clone(),
++		state_key: Some(StateKey::new()),
++		timestamp,
++		..Default::default()
++	};
++
++	let create_event_id = if tmp_id.is_some() {
++		services
++			.rooms
++			.timeline
++			.build_and_append_pdu(
++				create_pdu(custom_origin_server_ts),
++				sender_user,
++				tmp_id,
++				&state_lock,
++			)
++			.boxed()
++			.await?
++	} else {
++		// v12+: the room ID is the create event's hash, so the same sender
++		// creating the same room in the same millisecond gets the same ID, and
++		// the later request would build its room on top of the earlier one
++		// (merging them, or failing with "Event is not authorized"). Work the
++		// event out first and claim its room ID before storing it; if the ID
++		// is taken, move the timestamp on by a millisecond.
++		let mut timestamp = custom_origin_server_ts;
++		let mut attempts = 0_usize;
++		loop {
++			let (pdu, _) = services
++				.rooms
++				.timeline
++				.create_hash_and_sign_event(create_pdu(timestamp), sender_user, None, &state_lock)
++				.await?;
++			let derived = RoomId::parse(pdu.event_id.as_str().replace('$', "!"))?;
++
++			// Whoever got this ID first holds its lock while storing the create
++			// event, and once stored the room has a short ID.
++			let claim = match services.rooms.state.mutex.try_lock(derived.as_str()) {
++				| Ok(lock) => services
++					.rooms
++					.short
++					.get_shortroomid(&derived)
++					.await
++					.is_err()
++					.then_some(lock),
++				| Err(_) => None,
++			};
++			if let Some(room_lock) = claim {
++				let event_id = services
++					.rooms
++					.timeline
++					.build_and_append_pdu(
++						create_pdu(Some(MilliSecondsSinceUnixEpoch(pdu.origin_server_ts))),
++						sender_user,
++						None,
++						&room_lock,
++					)
++					.boxed()
++					.await?;
++				debug_assert_eq!(event_id, pdu.event_id, "create event is deterministic");
++				break event_id;
++			}
++
++			attempts = attempts.saturating_add(1);
++			if custom_origin_server_ts.is_some() || expect_room_id.is_some() || attempts > 1000
++			{
++				return Err!(Request(RoomInUse("Room with that room ID already exists")));
++			}
++			debug!("v12 room ID {derived} is taken, retrying with a later timestamp");
++			// A random step, or every request that collided here would collide
++			// again on the next millisecond.
++			let step = UInt::from(rand::random_range(1..=16_u32));
++			timestamp = Some(MilliSecondsSinceUnixEpoch(pdu.origin_server_ts.saturating_add(step)));
++		}
++	};
+ 	trace!("Created room create event with ID {}", &create_event_id);
+ 	let room_id = match room_id.clone() {
+ 		| Some(room_id) => room_id,

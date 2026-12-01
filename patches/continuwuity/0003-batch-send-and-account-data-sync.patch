@@ -1,0 +1,521 @@
+diff --git a/src/api/client/account_data.rs b/src/api/client/account_data.rs
+index 60fec42ab..94dd89822 100644
+--- a/src/api/client/account_data.rs
++++ b/src/api/client/account_data.rs
+@@ -1,6 +1,6 @@
+ use axum::extract::State;
+-use conduwuit::{Err, Result, err};
+-use conduwuit_service::Services;
++use conduwuit::{Err, Result, err, warn};
++use conduwuit_service::{Services, sending::EduBuf};
+ use ruma::{
+ 	RoomId, UserId,
+ 	api::client::config::{
+@@ -53,15 +53,35 @@ pub(crate) async fn set_room_account_data_route(
+ 		return Err!(Request(Forbidden("You cannot set account data for other users.")));
+ 	}
+ 
++	let event_type_s = body.event_type.to_string();
+ 	set_account_data(
+ 		&services,
+ 		Some(&body.room_id),
+ 		&body.user_id,
+-		&body.event_type.to_string(),
++		&event_type_s,
+ 		body.data.json(),
+ 	)
+ 	.await?;
+ 
++	if !body.identity.is_appservice()
++		&& matches!(event_type_s.as_str(), "m.marked_unread" | "com.beeper.mute" | "m.tag")
++	{
++		let mut buf = EduBuf::new();
++		serde_json::to_writer(
++			&mut buf,
++			&json!({
++				"type": &event_type_s,
++				"room_id": &body.room_id,
++				"sender": &body.user_id,
++				"content": body.data.json(),
++			}),
++		)
++		.expect("Serialized room account data");
++		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++			warn!(room_id = %body.room_id, event_type = %event_type_s, "Failed to queue room account data for appservices: {e}");
++		}
++	}
++
+ 	Ok(set_room_account_data::v3::Response::new())
+ }
+ 
+diff --git a/src/api/client/beeper_batch_send.rs b/src/api/client/beeper_batch_send.rs
+new file mode 100644
+index 000000000..12b722071
+--- /dev/null
++++ b/src/api/client/beeper_batch_send.rs
+@@ -0,0 +1,49 @@
++use axum::{
++	Json,
++	extract::{Path, Query, State},
++};
++use conduwuit::{Err, Result};
++use conduwuit_service::rooms::timeline::BatchSendRequest;
++use http::{HeaderMap, header::AUTHORIZATION};
++use ruma::OwnedRoomId;
++use serde::Deserialize;
++use serde_json::{Value, json};
++
++#[derive(Deserialize)]
++pub(crate) struct BatchSendQuery {
++	access_token: Option<String>,
++}
++
++/// # `POST /_matrix/client/unstable/com.beeper.backfill/rooms/{roomId}/batch_send`
++///
++/// Inserts a batch of historical events from an authenticated appservice.
++pub(crate) async fn beeper_batch_send_route(
++	State(services): State<crate::State>,
++	Path(room_id): Path<OwnedRoomId>,
++	Query(query): Query<BatchSendQuery>,
++	headers: HeaderMap,
++	Json(req): Json<BatchSendRequest>,
++) -> Result<Json<Value>> {
++	let token = headers
++		.get(AUTHORIZATION)
++		.and_then(|v| v.to_str().ok())
++		.and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
++		.map(str::to_owned)
++		.or(query.access_token);
++
++	let Some(token) = token.filter(|t| !t.is_empty()) else {
++		return Err!(Request(MissingToken("Missing access token.")));
++	};
++
++	if services.appservice.find_from_token(&token).await.is_err() {
++		return Err!(Request(Forbidden("Only appservices can use batch_send.")));
++	}
++
++	let event_ids = services
++		.rooms
++		.timeline
++		.batch_send_events(&room_id, req)
++		.await?;
++
++	Ok(Json(json!({ "event_ids": event_ids })))
++}
+diff --git a/src/api/client/mod.rs b/src/api/client/mod.rs
+index c0bb2dc98..5fb8a4ca8 100644
+--- a/src/api/client/mod.rs
++++ b/src/api/client/mod.rs
+@@ -4,6 +4,7 @@
+ pub(super) mod alias;
+ pub(super) mod appservice;
+ pub(super) mod backup;
++pub(super) mod beeper_batch_send;
+ pub(super) mod capabilities;
+ pub(super) mod context;
+ pub(super) mod dehydrated_device;
+@@ -49,6 +50,7 @@
+ pub(super) use alias::*;
+ pub(super) use appservice::*;
+ pub(super) use backup::*;
++pub(super) use beeper_batch_send::*;
+ pub(super) use capabilities::*;
+ pub(super) use context::*;
+ pub(super) use dehydrated_device::*;
+diff --git a/src/api/client/tag.rs b/src/api/client/tag.rs
+index 7a7c11f79..05bfc2bad 100644
+--- a/src/api/client/tag.rs
++++ b/src/api/client/tag.rs
+@@ -1,7 +1,8 @@
+ use std::collections::BTreeMap;
+ 
+ use axum::extract::State;
+-use conduwuit::Result;
++use conduwuit::{Result, warn};
++use conduwuit_service::sending::EduBuf;
+ use ruma::{
+ 	api::client::tag::{create_tag, delete_tag, get_tags},
+ 	events::{
+@@ -9,6 +10,7 @@
+ 		tag::{TagEvent, TagEventContent},
+ 	},
+ };
++use serde_json::json;
+ 
+ use crate::Ruma;
+ 
+@@ -34,6 +36,7 @@ pub(crate) async fn update_tag_route(
+ 		.tags
+ 		.insert(body.tag.clone().into(), body.tag_info.clone());
+ 
++	let content = tags_event.content.clone();
+ 	services
+ 		.account_data
+ 		.update(
+@@ -44,6 +47,23 @@ pub(crate) async fn update_tag_route(
+ 		)
+ 		.await?;
+ 
++	if !body.identity.is_appservice() {
++		let mut buf = EduBuf::new();
++		serde_json::to_writer(
++			&mut buf,
++			&json!({
++				"type": "m.tag",
++				"room_id": &body.room_id,
++				"sender": sender_user,
++				"content": content,
++			}),
++		)
++		.expect("Serialized m.tag account data");
++		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++			warn!(room_id = %body.room_id, "Failed to queue m.tag for appservices: {e}");
++		}
++	}
++
+ 	Ok(create_tag::v3::Response::new())
+ }
+ 
+@@ -66,6 +86,7 @@ pub(crate) async fn delete_tag_route(
+ 
+ 	tags_event.content.tags.remove(&body.tag.clone().into());
+ 
++	let content = tags_event.content.clone();
+ 	services
+ 		.account_data
+ 		.update(
+@@ -76,6 +97,23 @@ pub(crate) async fn delete_tag_route(
+ 		)
+ 		.await?;
+ 
++	if !body.identity.is_appservice() {
++		let mut buf = EduBuf::new();
++		serde_json::to_writer(
++			&mut buf,
++			&json!({
++				"type": "m.tag",
++				"room_id": &body.room_id,
++				"sender": sender_user,
++				"content": content,
++			}),
++		)
++		.expect("Serialized m.tag account data");
++		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++			warn!(room_id = %body.room_id, "Failed to queue m.tag for appservices: {e}");
++		}
++	}
++
+ 	Ok(delete_tag::v3::Response::new())
+ }
+ 
+diff --git a/src/api/client/unversioned.rs b/src/api/client/unversioned.rs
+index 8f5233aaf..a3ab37aa7 100644
+--- a/src/api/client/unversioned.rs
++++ b/src/api/client/unversioned.rs
+@@ -31,6 +31,12 @@ pub(crate) async fn get_supported_versions_route(
+ 		unstable_features.insert("org.matrix.msc4354".to_owned(), true);
+ 	}
+ 
++	// Beeper bridge extensions supported by our local homeserver patches:
++	// batch_send for paginated historical backfill, and room account data for
++	// bidirectional mute/tag/marked_unread sync.
++	unstable_features.insert("com.beeper.batch_sending".to_owned(), true);
++	unstable_features.insert("com.beeper.account_data_mute".to_owned(), true);
++
+ 	Ok(assign!(get_supported_versions::Response::new(versions()), {
+ 		unstable_features
+ 	}))
+diff --git a/src/api/router.rs b/src/api/router.rs
+index a7f8c6145..c59567abc 100644
+--- a/src/api/router.rs
++++ b/src/api/router.rs
+@@ -145,6 +145,10 @@ pub fn build(router: Router<State>, state: State) -> Router<State> {
+ 		.ruma_route(&client::sync_events_v5_route)
+ 		.ruma_route(&client::get_context_route)
+ 		.ruma_route(&client::get_message_events_route)
++		.route(
++			"/_matrix/client/unstable/com.beeper.backfill/rooms/{room_id}/batch_send",
++			post(client::beeper_batch_send_route),
++		)
+ 		.ruma_route(&client::search_events_route)
+ 		.ruma_route(&client::turn_server_route)
+ 		.ruma_route(&client::send_event_to_device_route)
+diff --git a/src/service/rooms/timeline/backfill.rs b/src/service/rooms/timeline/backfill.rs
+index ece996f6e..d1389d3a6 100644
+--- a/src/service/rooms/timeline/backfill.rs
++++ b/src/service/rooms/timeline/backfill.rs
+@@ -1,22 +1,52 @@
+-use std::collections::HashSet;
++use std::collections::{BTreeMap, HashSet};
+ 
+ use conduwuit::{Err, PduEvent};
+ use conduwuit_core::{
+ 	Result, debug, debug_warn, err, info,
+ 	matrix::{
+ 		event::Event,
+-		pdu::{PduCount, PduId, RawPduId},
++		pdu::{EventHash, PduCount, PduId, RawPduId},
+ 	},
++	utils::{self, stream::TryIgnore},
+ 	validated, warn,
+ };
+-use futures::FutureExt;
++use futures::{FutureExt, StreamExt};
+ use ruma::{
+-	CanonicalJsonObject, EventId, OwnedServerName, RoomId, ServerName, api::federation,
+-	events::TimelineEventType, uint,
++	CanonicalJsonObject, EventId, OwnedEventId, OwnedServerName, OwnedUserId, RoomId, ServerName,
++	UInt, api::federation,
++	events::{TimelineEventType, room::encrypted::Relation},
++	uint,
+ };
+-use serde_json::value::RawValue as RawJsonValue;
++use serde::Deserialize;
++use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
++
++use super::{ExtractBody, ExtractRelatesTo, ExtractRelatesToEventId};
++
++#[derive(Debug, Deserialize)]
++pub struct BatchSendEvent {
++	pub event_id: Option<OwnedEventId>,
++	pub sender: OwnedUserId,
++	#[serde(rename = "type")]
++	pub event_type: TimelineEventType,
++	pub origin_server_ts: Option<u64>,
++	pub content: Box<RawJsonValue>,
++	pub state_key: Option<String>,
++	pub redacts: Option<OwnedEventId>,
++	pub unsigned: Option<BTreeMap<String, serde_json::Value>>,
++}
+ 
+-use super::ExtractBody;
++#[derive(Debug, Deserialize)]
++pub struct BatchSendRequest {
++	#[serde(default)]
++	pub forward_if_no_messages: bool,
++	#[serde(default)]
++	pub forward: bool,
++	#[serde(default)]
++	pub send_notification: bool,
++	pub mark_read_by: Option<OwnedUserId>,
++	#[serde(default)]
++	pub events: Vec<BatchSendEvent>,
++}
+ 
+ impl super::Service {
+ 	/// Performs backfill, if it is required.
+@@ -315,4 +345,196 @@ pub(crate) async fn candidate_backfill_servers(
+ 		debug!(?candidate_backfill_servers, "Found candidate servers for backfill");
+ 		candidate_backfill_servers
+ 	}
++
++	/// Inserts a batch of historical events from a bridge (`com.beeper.batch_sending`).
++	///
++	/// Events arrive oldest-first. When inserting into an empty room with
++	/// `forward_if_no_messages` (or when `forward` is true), they are appended as
++	/// normal timeline PDUs so clients immediately see them in `/sync`. Otherwise
++	/// they are prepended as `PduCount::Backfilled(-count)` in reverse order so
++	/// backward pagination (`/messages?dir=b`) walks through every older batch in
++	/// exact chronological order.
++	#[tracing::instrument(skip(self, req), level = "debug")]
++	pub async fn batch_send_events(
++		&self,
++		room_id: &RoomId,
++		req: BatchSendRequest,
++	) -> Result<Vec<OwnedEventId>> {
++		let shortroomid = self.services.short.get_shortroomid(room_id).await?;
++		let insert_lock = self.mutex_insert.lock(room_id.as_str()).await;
++
++		let use_forward = if req.forward {
++			true
++		} else if req.forward_if_no_messages {
++			let existing = self
++				.db
++				.pdus_rev(room_id, PduCount::max())
++				.ignore_err()
++				.take(50)
++				.collect::<Vec<_>>()
++				.await;
++			!existing.iter().any(|(_, pdu)| {
++				matches!(
++					pdu.kind,
++					TimelineEventType::RoomMessage
++						| TimelineEventType::Sticker
++						| TimelineEventType::RoomEncrypted
++				) || pdu.kind.to_string().contains("poll.start")
++			})
++		} else {
++			false
++		};
++
++		let mut prepared: Vec<(usize, Option<(PduEvent, CanonicalJsonObject)>, OwnedEventId)> =
++			Vec::with_capacity(req.events.len());
++		let mut seen_in_batch: HashSet<OwnedEventId> = HashSet::with_capacity(req.events.len());
++
++		for (idx, ev) in req.events.into_iter().enumerate() {
++			let event_id = match ev.event_id {
++				| Some(id) => id,
++				| None => {
++					let n = self.services.globals.next_count()?;
++					EventId::parse(format!("$batch_{n}"))?
++				},
++			};
++
++			if !seen_in_batch.insert(event_id.clone()) || self.get_pdu_id(&event_id).await.is_ok()
++			{
++				prepared.push((idx, None, event_id));
++				continue;
++			}
++
++			let pdu = PduEvent {
++				event_id: event_id.clone(),
++				room_id: Some(room_id.to_owned()),
++				sender: ev.sender,
++				origin: None,
++				origin_server_ts: UInt::new_saturating(
++					ev.origin_server_ts.unwrap_or_else(utils::millis_since_unix_epoch),
++				),
++				kind: ev.event_type,
++				content: ev.content,
++				sticky: None,
++				state_key: ev.state_key.map(Into::into),
++				prev_events: Vec::new(),
++				depth: uint!(1),
++				auth_events: Vec::new(),
++				redacts: ev.redacts,
++				unsigned: ev
++					.unsigned
++					.filter(|u| !u.is_empty())
++					.and_then(|u| to_raw_value(&u).ok()),
++				hashes: EventHash { sha256: String::new() },
++				signatures: None,
++			};
++
++			let pdu_json = utils::to_canonical_object(&pdu).map_err(|e| {
++				err!(Request(BadJson(warn!("Failed to serialize batch PDU: {e}"))))
++			})?;
++			prepared.push((idx, Some((pdu, pdu_json)), event_id));
++		}
++
++		let mut out_ids: Vec<Option<OwnedEventId>> = vec![None; prepared.len()];
++		let mut last_normal_count: Option<u64> = None;
++
++		let order: Vec<usize> = if use_forward {
++			(0..prepared.len()).collect()
++		} else {
++			(0..prepared.len()).rev().collect()
++		};
++
++		let mut slots: Vec<Option<(usize, Option<(PduEvent, CanonicalJsonObject)>, OwnedEventId)>> =
++			prepared.into_iter().map(Some).collect();
++
++		for pos in order {
++			let (idx, entry, event_id) = slots[pos].take().expect("slot visited once");
++			out_ids[idx] = Some(event_id.clone());
++
++			let Some((pdu, pdu_json)) = entry else {
++				continue;
++			};
++
++			let _shorteventid = self
++				.services
++				.short
++				.get_or_create_shorteventid(&pdu.event_id)
++				.await;
++
++			let (pdu_id, count_for_rel) = if use_forward {
++				let c = self.services.globals.next_count()?;
++				let count = PduCount::Normal(c);
++				let pdu_id: RawPduId = PduId { shortroomid, shorteventid: count }.into();
++				self.db
++					.append_pdu(&pdu_id, &pdu, room_id, &pdu_json, count)
++					.await;
++				last_normal_count = Some(c);
++				(pdu_id, count)
++			} else {
++				let c: i64 = self.services.globals.next_count()?.try_into()?;
++				let count = PduCount::Backfilled(validated!(0 - c));
++				let pdu_id: RawPduId = PduId { shortroomid, shorteventid: count }.into();
++				self.db
++					.prepend_backfill_pdu(&pdu_id, &pdu.event_id, &pdu_json);
++				(pdu_id, count)
++			};
++
++			if pdu.kind == TimelineEventType::RoomMessage {
++				if let Ok(content) = pdu.get_content::<ExtractBody>() {
++					if let Some(body) = content.body {
++						self.services.search.index_pdu(shortroomid, &pdu_id, &body);
++					}
++				}
++			}
++
++			if let Ok(content) = pdu.get_content::<ExtractRelatesToEventId>() {
++				if let Ok(related_pducount) = self.get_pdu_count(&content.relates_to.event_id).await
++				{
++					self.services
++						.pdu_metadata
++						.add_relation(count_for_rel, related_pducount);
++				}
++			}
++			if let Ok(content) = pdu.get_content::<ExtractRelatesTo>() {
++				match content.relates_to {
++					| Relation::Reply(in_reply_to) => {
++						if let Ok(related_pducount) =
++							self.get_pdu_count(&in_reply_to.in_reply_to.event_id).await
++						{
++							self.services
++								.pdu_metadata
++								.add_relation(count_for_rel, related_pducount);
++						}
++					},
++					| Relation::Thread(thread) => {
++						self.services
++							.threads
++							.add_to_thread(&thread.event_id, &pdu)
++							.await
++							.ok();
++					},
++					| _ => {},
++				}
++			}
++		}
++
++		drop(insert_lock);
++
++		if use_forward {
++			if let Some(ref user_id) = req.mark_read_by {
++				self.services
++					.user
++					.reset_notification_counts(user_id, room_id);
++				if let Some(c) = last_normal_count {
++					self.services
++						.read_receipt
++						.private_read_set(room_id, user_id, c);
++				}
++			} else if req.send_notification && last_normal_count.is_some() {
++				// Leave unread count untouched when notifications were not requested.
++			}
++			self.services.sync.wake_all_joined(room_id).await;
++		}
++
++		Ok(out_ids.into_iter().flatten().collect())
++	}
+ }
+diff --git a/src/service/rooms/timeline/mod.rs b/src/service/rooms/timeline/mod.rs
+index 715d52855..47cfc5e67 100644
+--- a/src/service/rooms/timeline/mod.rs
++++ b/src/service/rooms/timeline/mod.rs
+@@ -27,7 +27,11 @@
+ use serde::Deserialize;
+ 
+ use self::data::Data;
+-pub use self::{create::pdu_fits, data::PdusIterItem};
++pub use self::{
++	backfill::{BatchSendEvent, BatchSendRequest},
++	create::pdu_fits,
++	data::PdusIterItem,
++};
+ use crate::{
+ 	Dep, account_data, admin, appservice, config, globals, pusher, rooms, sending, server_keys,
+ 	sync, users,

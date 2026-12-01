@@ -1,0 +1,1373 @@
+diff --git a/pkg/connector/backfill_e2ee.go b/pkg/connector/backfill_e2ee.go
+index ae1ee69..84e42ae 100644
+--- a/pkg/connector/backfill_e2ee.go
++++ b/pkg/connector/backfill_e2ee.go
+@@ -4,10 +4,13 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"strconv"
+ 	"time"
+ 
++	"github.com/rs/zerolog"
+ 	"go.mau.fi/whatsmeow"
+ 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
++	"go.mau.fi/whatsmeow/proto/waArmadilloMiTransportAdminMessage"
+ 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+ 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
+ 	"go.mau.fi/whatsmeow/types"
+@@ -70,6 +73,17 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+ 	if err != nil || parent == nil {
+ 		return nil, err
+ 	}
++	if admin := message.Message.Message.GetMiTransportAdminMessage(); admin != nil {
++		return m.convertArchiveAdminMessage(ctx, portal, parent, admin.GetPayload())
++	}
++	switch parent.GetType() {
++	case bridgev2.RemoteEventMessageUpsert, bridgev2.RemoteEventMessage:
++	default:
++		// An edit, reaction or unsend whose message is not in this page,
++		// or a signal: nothing to show on its own.
++		zerolog.Ctx(ctx).Debug().Str("message_id", parent.Info.ID).Msg("Skipping Messenger archive entry that is not a message")
++		return nil, nil
++	}
+ 	type archiveReaction struct {
+ 		message     *WAMessageEvent
+ 		timestampMS int64
+@@ -99,7 +113,13 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+ 			continue
+ 		}
+ 		content := decoded.GetConsumerApplication().GetPayload().GetContent()
+-		if reaction := content.GetReactionMessage(); reaction != nil {
++		if revoke := decoded.GetConsumerApplication().GetPayload().GetApplicationData().GetRevoke(); revoke != nil {
++			if target := revoke.GetKey().GetID(); target == "" || target == parent.Info.ID {
++				// Unsent: as the live bridge redacts it, backfill leaves it out.
++				return nil, nil
++			}
++			continue
++		} else if reaction := content.GetReactionMessage(); reaction != nil {
+ 			if target := reaction.GetKey().GetID(); target != "" && target != parent.Info.ID {
+ 				return nil, errors.New("archive reaction references a different message")
+ 			}
+@@ -123,12 +143,17 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+ 		} else if armadillo := decoded.GetArmadillo(); armadillo != nil && (armadillo.GetPayload().GetContent() == nil || armadillo.GetPayload().GetContent().GetRavenActionNotifMessage() != nil) {
+ 			continue
+ 		} else {
++			// Something about the message this code does not know: the
++			// message itself is still worth showing.
+ 			consumerPayload := decoded.GetConsumerApplication().GetPayload()
+-			return nil, fmt.Errorf(
+-				"unsupported Messenger archive supplemental (message %T, payload %T, content %T, application data %T, armadillo content %T)",
+-				decoded.Message, consumerPayload.GetPayload(), content.GetContent(), consumerPayload.GetApplicationData().GetApplicationContent(),
+-				decoded.GetArmadillo().GetPayload().GetContent().GetContent(),
+-			)
++			zerolog.Ctx(ctx).Warn().
++				Str("message_id", parent.Info.ID).
++				Type("message_type", decoded.Message).
++				Type("payload_type", consumerPayload.GetPayload()).
++				Type("content_type", content.GetContent()).
++				Type("application_data_type", consumerPayload.GetApplicationData().GetApplicationContent()).
++				Type("armadillo_content_type", decoded.GetArmadillo().GetPayload().GetContent().GetContent()).
++				Msg("Ignoring unsupported Messenger archive supplemental")
+ 		}
+ 	}
+ 	if latestEdit != nil {
+@@ -186,3 +211,24 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+ 	}
+ 	return result, nil
+ }
++
++// convertArchiveAdminMessage: a line Messenger keeps in an encrypted chat's
++// history, such as a theme, nickname, member or group name change.
++func (m *MetaClient) convertArchiveAdminMessage(ctx context.Context, portal *bridgev2.Portal, parent *WAMessageEvent, payload []byte) (*bridgev2.BackfillMessage, error) {
++	var admin waArmadilloMiTransportAdminMessage.MiTransportAdminMessage
++	if err := proto.Unmarshal(payload, &admin); err != nil {
++		return nil, fmt.Errorf("invalid Messenger archive admin message: %w", err)
++	}
++	sender := parent.GetSender()
++	if _, ok := portal.GetIntentFor(ctx, sender, m.UserLogin, bridgev2.RemoteEventBackfill); !ok {
++		return nil, nil
++	}
++	actor, _ := strconv.ParseInt(parent.Info.Sender.User, 10, 64)
++	return &bridgev2.BackfillMessage{
++		ConvertedMessage: m.Main.MsgConv.MetaAdminToMatrix(ctx, actor, &admin),
++		Sender:           sender,
++		ID:               parent.GetID(),
++		Timestamp:        parent.Info.Timestamp,
++		StreamOrder:      parent.Info.Timestamp.UnixMilli(),
++	}, nil
++}
+diff --git a/pkg/msgconv/from-whatsapp.go b/pkg/msgconv/from-whatsapp.go
+index 9018710..34ffcd0 100644
+--- a/pkg/msgconv/from-whatsapp.go
++++ b/pkg/msgconv/from-whatsapp.go
+@@ -485,31 +485,11 @@ func (mc *MessageConverter) waConsumerToMatrix(ctx context.Context, rawContent *
+ 				GeoURI:  fmt.Sprintf("geo:%f,%f", content.LiveLocationMessage.GetLocation().GetDegreesLatitude(), content.LiveLocationMessage.GetLocation().GetDegreesLongitude()),
+ 			},
+ 		})
+-	case *waConsumerApplication.ConsumerApplication_Content_ContactMessage:
+-		parts = append(parts, &bridgev2.ConvertedMessagePart{
+-			Type: event.EventMessage,
+-			Content: &event.MessageEventContent{
+-				MsgType: event.MsgNotice,
+-				Body:    "Unsupported message (contact)\n\nPlease open in the " + appName(ctx),
+-			},
+-		})
+-	case *waConsumerApplication.ConsumerApplication_Content_ContactsArrayMessage:
+-		parts = append(parts, &bridgev2.ConvertedMessagePart{
+-			Type: event.EventMessage,
+-			Content: &event.MessageEventContent{
+-				MsgType: event.MsgNotice,
+-				Body:    "Unsupported message (contacts array)\n\nPlease open in the " + appName(ctx),
+-			},
+-		})
+ 	default:
+-		zerolog.Ctx(ctx).Warn().Type("content_type", content).Msg("Unrecognized content type")
+-		parts = append(parts, &bridgev2.ConvertedMessagePart{
+-			Type: event.EventMessage,
+-			Content: &event.MessageEventContent{
+-				MsgType: event.MsgNotice,
+-				Body:    fmt.Sprintf("Unsupported message (%T)\n\nPlease open in the %s", content, appName(ctx)),
+-			},
+-		})
++		if extra, ok := mc.waConsumerExtraToMatrix(ctx, rawContent); ok {
++			return append(parts, extra...)
++		}
++		parts = append(parts, unsupportedPart(ctx, content))
+ 	}
+ 	return
+ }
+@@ -611,6 +591,9 @@ func (mc *MessageConverter) waExternalLinkShareToMatrix(ctx context.Context, con
+ }
+ 
+ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context, content *waArmadilloXMA.ExtendedContentMessage) (parts []*bridgev2.ConvertedMessagePart) {
++	if part := waCallXMAToMatrix(content); part != nil {
++		return []*bridgev2.ConvertedMessagePart{part}
++	}
+ 	body := content.GetMessageText()
+ 	nativeURL := ""
+ 	for _, cta := range content.GetCtas() {
+@@ -632,6 +615,10 @@ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context
+ 	}
+ 	msgtype := event.MsgText
+ 	if body == "" {
++		body = xmaFallbackText(content)
++	}
++	if body == "" {
++		zerolog.Ctx(ctx).Warn().Stringer("target_type", content.GetTargetType()).Msg("XMA without any text")
+ 		body = fmt.Sprintf("Unsupported message\n\nPlease open in the %s", appName(ctx))
+ 		msgtype = event.MsgNotice
+ 	}
+@@ -711,13 +698,7 @@ func (mc *MessageConverter) waRavenMessageToMatrix(ctx context.Context, message
+ 		addVideoMetadata(converted, video.GetAncillary())
+ 		return converted, nil
+ 	default:
+-		return &bridgev2.ConvertedMessagePart{
+-			Type: event.EventMessage,
+-			Content: &event.MessageEventContent{
+-				MsgType: event.MsgNotice,
+-				Body:    fmt.Sprintf("Unsupported message (%T)\n\nPlease open in the %s", message.GetMediaContent(), appName(ctx)),
+-			},
+-		}, nil
++		return unsupportedPart(ctx, message.GetMediaContent()), nil
+ 	}
+ }
+ 
+@@ -768,27 +749,19 @@ func (mc *MessageConverter) waArmadilloToMatrix(ctx context.Context, rawContent
+ 	case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:
+ 		return mc.waArmadilloGalleryToMatrix(ctx, content.ImageGalleryMessage), nil
+ 	default:
+-		zerolog.Ctx(ctx).Warn().Type("content_type", content).Msg("Unrecognized armadillo content type")
+-		parts = append(parts, &bridgev2.ConvertedMessagePart{
+-			Type: event.EventMessage,
+-			Content: &event.MessageEventContent{
+-				MsgType: event.MsgNotice,
+-				Body:    fmt.Sprintf("Unsupported message (%T)\n\nPlease open in the %s", content, appName(ctx)),
+-			},
+-		})
++		if extra, override, ok := mc.waArmadilloExtraToMatrix(ctx, rawContent); ok {
++			return append(parts, extra...), override
++		}
++		parts = append(parts, unsupportedPart(ctx, content))
+ 	}
+ 	return
+ }
+ 
+ func (mc *MessageConverter) instamadilloToMatrix(ctx context.Context, rawContent *instamadilloAddMessage.AddMessagePayload) (parts []*bridgev2.ConvertedMessagePart, replyOverride *waCommon.MessageKey) {
+-	// TODO implement
+-	return []*bridgev2.ConvertedMessagePart{{
+-		Type: event.EventMessage,
+-		Content: &event.MessageEventContent{
+-			MsgType: event.MsgNotice,
+-			Body:    "Unsupported encrypted Instagram message",
+-		},
+-	}}, nil
++	if extra, ok := mc.instamadilloExtraToMatrix(ctx, rawContent); ok {
++		return extra, nil
++	}
++	return []*bridgev2.ConvertedMessagePart{unsupportedPart(ctx, rawContent.GetContent().GetAddMessageContent())}, nil
+ }
+ 
+ func (mc *MessageConverter) WhatsAppToMatrix(
+@@ -884,13 +857,7 @@ func (mc *MessageConverter) WhatsAppToMatrix(
+ 				DontBridge: dontBridge,
+ 			}}
+ 		} else {
+-			cm.Parts = []*bridgev2.ConvertedMessagePart{{
+-				Type: event.EventMessage,
+-				Content: &event.MessageEventContent{
+-					MsgType: event.MsgNotice,
+-					Body:    "Unsupported message content type",
+-				},
+-			}}
++			cm.Parts = []*bridgev2.ConvertedMessagePart{unsupportedPart(ctx, evt.Message)}
+ 		}
+ 	}
+ 	if qm := evt.FBApplication.GetMetadata().GetQuotedMessage(); qm != nil {
+diff --git a/pkg/msgconv/oncemsg.go b/pkg/msgconv/oncemsg.go
+new file mode 100644
+index 0000000..d69acdd
+--- /dev/null
++++ b/pkg/msgconv/oncemsg.go
+@@ -0,0 +1,806 @@
++// OnceMsg additions to mautrix-meta: end-to-end encrypted Messenger (and
++// Instagram) messages that upstream showed as "Unsupported message (<Go
++// type>)": replies to notes, the like sticker, screenshots, payments, polls,
++// contacts, calls, XMAs sent with a SEAR id, and the admin messages of the
++// encrypted history archive (theme, nicknames, group name, members, pins...).
++
++package msgconv
++
++import (
++	"cmp"
++	"context"
++	"fmt"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/whatsmeow/proto/instamadilloAddMessage"
++	"go.mau.fi/whatsmeow/proto/instamadilloCoreTypeMedia"
++	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
++	"go.mau.fi/whatsmeow/proto/waArmadilloMiTransportAdminMessage"
++	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
++	"go.mau.fi/whatsmeow/proto/waCommon"
++	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/event"
++
++	"go.mau.fi/mautrix-meta/pkg/metaid"
++)
++
++func messagePart(msgType event.MessageType, body string) *bridgev2.ConvertedMessagePart {
++	return &bridgev2.ConvertedMessagePart{
++		Type:    event.EventMessage,
++		Content: &event.MessageEventContent{MsgType: msgType, Body: body},
++	}
++}
++
++// hiddenPart is saved like any part, so replies to it and edits or unsends
++// of it resolve, but never sent to Matrix: receipts and control messages
++// that Messenger does not show in the chat either.
++func hiddenPart(what string) *bridgev2.ConvertedMessagePart {
++	part := messagePart(event.MsgNotice, what)
++	part.DontBridge = true
++	return part
++}
++
++// unsupportedPart is a message of a kind the bridge cannot show. The body
++// says so in words; the Go type only goes to the log.
++func unsupportedPart(ctx context.Context, content any) *bridgev2.ConvertedMessagePart {
++	zerolog.Ctx(ctx).Warn().Type("content_type", content).Msg("Unsupported Meta message content")
++	part := messagePart(event.MsgNotice, fmt.Sprintf("Unsupported message\n\nPlease open in the %s", appName(ctx)))
++	part.Extra = map[string]any{"fi.mau.unsupported": true}
++	return part
++}
++
++// addQuote puts a line of context above a message, such as the note it
++// replies to: a blockquote in HTML, a "> " line in the plain body (which
++// clients drop like a reply fallback when they show the HTML).
++func addQuote(part *bridgev2.ConvertedMessagePart, quote string) {
++	part.Content.EnsureHasHTML()
++	part.Content.FormattedBody = "<blockquote>" + event.TextToHTML(quote) + "</blockquote>" + part.Content.FormattedBody
++	part.Content.Body = "> " + strings.ReplaceAll(quote, "\n", "\n> ") + "\n\n" + part.Content.Body
++}
++
++func quotePart(quote string) *bridgev2.ConvertedMessagePart {
++	part := messagePart(event.MsgNotice, quote)
++	part.Content.Format = event.FormatHTML
++	part.Content.FormattedBody = "<blockquote>" + event.TextToHTML(quote) + "</blockquote>"
++	return part
++}
++
++// unknownFields: the numbers of the fields these protobufs do not know, so
++// the log says which newer content type a hidden message had.
++func unknownFields(msg proto.Message) []int32 {
++	if msg == nil || !msg.ProtoReflect().IsValid() {
++		return nil
++	}
++	var nums []int32
++	b := msg.ProtoReflect().GetUnknown()
++	for len(b) > 0 {
++		num, typ, n := protowire.ConsumeTag(b)
++		if n < 0 {
++			break
++		}
++		b = b[n:]
++		if n = protowire.ConsumeFieldValue(num, typ, b); n < 0 {
++			break
++		}
++		b = b[n:]
++		nums = append(nums, int32(num))
++	}
++	return nums
++}
++
++func isWebURL(s string) bool {
++	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
++}
++
++func enumWords(s string) string {
++	return strings.ToLower(strings.ReplaceAll(s, "_", " "))
++}
++
++// waArmadilloExtraToMatrix converts the Armadillo content types upstream
++// does not. ok is false for a type it does not know either.
++func (mc *MessageConverter) waArmadilloExtraToMatrix(ctx context.Context, rawContent *waArmadilloApplication.Armadillo_Content) (parts []*bridgev2.ConvertedMessagePart, replyOverride *waCommon.MessageKey, ok bool) {
++	one := func(part *bridgev2.ConvertedMessagePart) []*bridgev2.ConvertedMessagePart {
++		return []*bridgev2.ConvertedMessagePart{part}
++	}
++	switch content := rawContent.GetContent().(type) {
++	case nil:
++		// A type newer than these protobufs (such as Homebase sharing
++		// controls): control messages so far, which Messenger does not show.
++		zerolog.Ctx(ctx).Info().Ints32("unknown_fields", unknownFields(rawContent)).Msg("Hiding Armadillo message with unknown content")
++		return one(hiddenPart("Unknown message")), nil, true
++	case *waArmadilloApplication.Armadillo_Content_CommonSticker_:
++		// The like button: the emoji, as in unencrypted chats.
++		return one(messagePart(event.MsgText, "👍")), nil, true
++	case *waArmadilloApplication.Armadillo_Content_ScreenshotAction_:
++		body := "took a screenshot"
++		if content.ScreenshotAction.GetScreenshotType() == waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREEN_RECORDING {
++			body = "recorded the screen"
++		}
++		return one(messagePart(event.MsgEmote, body)), nil, true
++	case *waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_:
++		notif := content.RavenActionNotifMessage
++		if notif.GetActionType() == waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_SCREENSHOT {
++			return one(messagePart(event.MsgEmote, "took a screenshot of a disappearing message")), notif.GetKey(), true
++		}
++		// Played (seen) or turned off: receipts, not messages.
++		return one(hiddenPart("Disappearing message " + enumWords(notif.GetActionType().String()))), nil, true
++	case *waArmadilloApplication.Armadillo_Content_ExtendedMessageContentWithSear:
++		return mc.waSearContentToMatrix(ctx, content.ExtendedMessageContentWithSear), nil, true
++	case *waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage_:
++		return mc.waPaymentToMatrix(ctx, content.PaymentsTransactionMessage), nil, true
++	case *waArmadilloApplication.Armadillo_Content_NoteReplyMessage_:
++		return mc.waNoteReplyToMatrix(ctx, content.NoteReplyMessage), nil, true
++	case *waArmadilloApplication.Armadillo_Content_NetworkVerificationMessage_:
++		if code := strings.TrimSpace(content.NetworkVerificationMessage.GetCodeText()); code != "" {
++			return one(messagePart(event.MsgNotice, code)), nil, true
++		}
++		return one(hiddenPart("Network verification")), nil, true
++	}
++	return nil, nil, false
++}
++
++// waNoteReplyToMatrix: a reply to a Messenger note (the short status above
++// a profile picture), with the note quoted above the reply.
++func (mc *MessageConverter) waNoteReplyToMatrix(ctx context.Context, reply *waArmadilloApplication.Armadillo_Content_NoteReplyMessage) []*bridgev2.ConvertedMessagePart {
++	quote := "Reply to note"
++	if note := strings.TrimSpace(reply.GetNoteText().GetText()); note != "" {
++		quote += ": " + note
++	}
++	switch content := reply.GetNoteReplyContent().(type) {
++	case *waArmadilloApplication.Armadillo_Content_NoteReplyMessage_TextContent:
++		part := mc.WhatsAppTextToMatrix(ctx, content.TextContent)
++		addQuote(part, quote)
++		return []*bridgev2.ConvertedMessagePart{part}
++	case *waArmadilloApplication.Armadillo_Content_NoteReplyMessage_StickerContent:
++		sticker, caption, err := mc.convertWhatsAppSticker(ctx, &waConsumerApplication.ConsumerApplication_StickerMessage{Sticker: content.StickerContent})
++		return noteReplyMediaParts(ctx, quote, sticker, caption, err)
++	case *waArmadilloApplication.Armadillo_Content_NoteReplyMessage_VideoContent:
++		video, caption, err := mc.convertWhatsAppVideo(ctx, &waConsumerApplication.ConsumerApplication_VideoMessage{Video: content.VideoContent})
++		return noteReplyMediaParts(ctx, quote, video, caption, err)
++	default:
++		return []*bridgev2.ConvertedMessagePart{quotePart(quote)}
++	}
++}
++
++// noteReplyMediaParts: the quoted note, then the media and its caption.
++func noteReplyMediaParts(ctx context.Context, quote string, media, caption *bridgev2.ConvertedMessagePart, err error) []*bridgev2.ConvertedMessagePart {
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to convert note reply media")
++		media, caption = wrapError("Failed to transfer media", err), nil
++	}
++	parts := []*bridgev2.ConvertedMessagePart{quotePart(quote), media}
++	if caption != nil {
++		parts = append(parts, caption)
++	}
++	return parts
++}
++
++// waSearContentToMatrix: an XMA (share card) sent with a server-side id;
++// the payload is the same ExtendedContentMessage as a plain XMA.
++func (mc *MessageConverter) waSearContentToMatrix(ctx context.Context, sear *waArmadilloApplication.Armadillo_Content_ExtendedContentMessageWithSear) []*bridgev2.ConvertedMessagePart {
++	var xma waArmadilloXMA.ExtendedContentMessage
++	if len(sear.GetPayload()) > 0 && proto.Unmarshal(sear.GetPayload(), &xma) == nil &&
++		(xma.GetMessageText() != "" || xma.GetTitleText() != "" || xma.GetSubtitleText() != "" || len(xma.GetCtas()) > 0) {
++		return mc.waExtendedContentMessageToMatrix(ctx, &xma)
++	}
++	if link := sear.GetNativeURL(); isWebURL(link) {
++		return []*bridgev2.ConvertedMessagePart{messagePart(event.MsgText, link)}
++	}
++	return []*bridgev2.ConvertedMessagePart{unsupportedPart(ctx, sear)}
++}
++
++func (mc *MessageConverter) waPaymentToMatrix(ctx context.Context, payment *waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage) []*bridgev2.ConvertedMessagePart {
++	if xma := payment.GetExtendedContentMessage(); xma != nil && (xma.GetMessageText() != "" || xma.GetTitleText() != "") {
++		return mc.waExtendedContentMessageToMatrix(ctx, xma)
++	}
++	return []*bridgev2.ConvertedMessagePart{messagePart(event.MsgNotice, paymentText(payment.GetAmount(), payment.GetCurrency(), payment.GetPaymentStatus()))}
++}
++
++func paymentText(amount, currency string, status waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage_PaymentStatus) string {
++	body := "Payment"
++	if status == waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage_REQUEST_INITED {
++		body = "Payment request"
++	}
++	if value := strings.TrimSpace(amount + " " + currency); value != "" {
++		body += ": " + value
++	}
++	if state := paymentState(status.String()); state != "" {
++		body += " (" + state + ")"
++	}
++	return body
++}
++
++// paymentState: a payment status in a word or two, from the last word of
++// its name (TRANSFER_COMPLETED, REQUEST_TRANSFER_FAILED...).
++func paymentState(name string) string {
++	switch {
++	case name == "PAYMENT_UNKNOWN", name == "REQUEST_INITED", !strings.Contains(name, "_"):
++		return ""
++	case strings.HasSuffix(name, "_PARTIAL_REFUND"):
++		return "partially refunded"
++	case strings.HasSuffix(name, "_CHARGED_BACK"):
++		return "charged back"
++	case strings.HasSuffix(name, "_PENDING_CANCELED"):
++		return "canceled"
++	case strings.HasSuffix(name, "_INITED"), strings.Contains(name, "_PENDING"):
++		return "pending"
++	}
++	return strings.ToLower(name[strings.LastIndexByte(name, '_')+1:])
++}
++
++// waCallXMAToMatrix: the call cards Messenger puts in the chat (calls
++// themselves are not bridged). nil when the XMA is not a call.
++func waCallXMAToMatrix(content *waArmadilloXMA.ExtendedContentMessage) *bridgev2.ConvertedMessagePart {
++	var callType, fallback string
++	missed := false
++	switch content.GetTargetType() {
++	case waArmadilloXMA.ExtendedContentMessage_RTC_AUDIO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_GROUP_AUDIO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_AUDIO_CALL:
++		callType, fallback = "voice", "Voice call"
++	case waArmadilloXMA.ExtendedContentMessage_RTC_VIDEO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_GROUP_VIDEO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_VIDEO_CALL:
++		callType, fallback = "video", "Video call"
++	case waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_AUDIO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_GROUP_AUDIO_CALL:
++		callType, fallback, missed = "voice", "Missed voice call", true
++	case waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_VIDEO_CALL, waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_GROUP_VIDEO_CALL:
++		callType, fallback, missed = "video", "Missed video call", true
++	default:
++		return nil
++	}
++	body := cmp.Or(strings.TrimSpace(content.GetTitleText()), fallback)
++	if missed && !strings.Contains(strings.ToLower(body), "missed") {
++		body = fallback
++	}
++	if sub := strings.TrimSpace(content.GetSubtitleText()); sub != "" {
++		body += " · " + sub
++	}
++	part := messagePart(event.MsgNotice, body)
++	part.Extra = map[string]any{
++		"com.beeper.action_message": map[string]any{"type": "call", "call_type": callType},
++	}
++	return part
++}
++
++// xmaFallbackText: what an XMA without message text still says.
++func xmaFallbackText(content *waArmadilloXMA.ExtendedContentMessage) string {
++	lines := make([]string, 0, 3)
++	for _, s := range []string{content.GetTitleText(), content.GetSubtitleText()} {
++		if s = strings.TrimSpace(s); s != "" {
++			lines = append(lines, s)
++		}
++	}
++	if len(lines) == 0 {
++		if s := strings.TrimSpace(content.GetHeaderTitle()); s != "" {
++			lines = append(lines, s)
++		}
++	}
++	return strings.Join(lines, "\n")
++}
++
++// waConsumerExtraToMatrix converts the consumer content types upstream does
++// not. ok is false for a type it does not know either.
++func (mc *MessageConverter) waConsumerExtraToMatrix(ctx context.Context, rawContent *waConsumerApplication.ConsumerApplication_Content) (parts []*bridgev2.ConvertedMessagePart, ok bool) {
++	one := func(part *bridgev2.ConvertedMessagePart) []*bridgev2.ConvertedMessagePart {
++		return []*bridgev2.ConvertedMessagePart{part}
++	}
++	switch content := rawContent.GetContent().(type) {
++	case nil:
++		// Not a message: an unsend, a signal, or a type newer than these
++		// protobufs. Shown as nothing, as by Messenger.
++		zerolog.Ctx(ctx).Info().Ints32("unknown_fields", unknownFields(rawContent)).Msg("Hiding consumer message without content")
++		return one(hiddenPart("Unknown message")), true
++	case *waConsumerApplication.ConsumerApplication_Content_ContactMessage:
++		return one(messagePart(event.MsgText, "Contact: "+contactText(content.ContactMessage))), true
++	case *waConsumerApplication.ConsumerApplication_Content_ContactsArrayMessage:
++		contacts := content.ContactsArrayMessage
++		blocks := make([]string, 0, len(contacts.GetContacts())+1)
++		blocks = append(blocks, "Contacts: "+cmp.Or(contacts.GetDisplayName(), fmt.Sprintf("%d contacts", len(contacts.GetContacts()))))
++		for _, contact := range contacts.GetContacts() {
++			blocks = append(blocks, contactText(contact))
++		}
++		return one(messagePart(event.MsgText, strings.Join(blocks, "\n\n"))), true
++	case *waConsumerApplication.ConsumerApplication_Content_StatusTextMessage:
++		return one(mc.WhatsAppTextToMatrix(ctx, content.StatusTextMessage.GetText().GetText())), true
++	case *waConsumerApplication.ConsumerApplication_Content_GroupInviteMessage:
++		invite := content.GroupInviteMessage
++		var part *bridgev2.ConvertedMessagePart
++		if invite.GetCaption().GetText() != "" {
++			part = mc.WhatsAppTextToMatrix(ctx, invite.GetCaption())
++		} else {
++			part = messagePart(event.MsgText, "")
++		}
++		quote := "Group invite"
++		if name := strings.TrimSpace(invite.GetGroupName()); name != "" {
++			quote += ": " + name
++		}
++		if part.Content.Body == "" {
++			part.Content.Body = quote
++		} else {
++			addQuote(part, quote)
++		}
++		return one(part), true
++	case *waConsumerApplication.ConsumerApplication_Content_PollCreationMessage:
++		return one(pollPart(content.PollCreationMessage, appName(ctx))), true
++	case *waConsumerApplication.ConsumerApplication_Content_PollUpdateMessage,
++		*waConsumerApplication.ConsumerApplication_Content_ReactionMessage,
++		*waConsumerApplication.ConsumerApplication_Content_EditMessage:
++		// Votes are encrypted to the poll; reactions and edits are handled
++		// as events of their own. None is a message to show.
++		return one(hiddenPart("Update to another message")), true
++	}
++	return nil, false
++}
++
++// pollPart: an encrypted chat's poll as text. Its votes are encrypted to
++// the poll and cannot be shown or cast here.
++func pollPart(poll *waConsumerApplication.ConsumerApplication_PollCreationMessage, app string) *bridgev2.ConvertedMessagePart {
++	question := cmp.Or(strings.TrimSpace(poll.GetName()), "Poll")
++	lines := make([]string, 0, len(poll.GetOptions()))
++	items := make([]string, 0, len(poll.GetOptions()))
++	for i, opt := range poll.GetOptions() {
++		lines = append(lines, fmt.Sprintf("%d. %s", i+1, opt.GetOptionName()))
++		items = append(items, "<li>"+event.TextToHTML(opt.GetOptionName())+"</li>")
++	}
++	note := "Vote in the " + app
++	part := messagePart(event.MsgText, fmt.Sprintf("Poll: %s\n%s\n\n%s", question, strings.Join(lines, "\n"), note))
++	part.Content.Format = event.FormatHTML
++	part.Content.FormattedBody = fmt.Sprintf("<p><strong>Poll:</strong> %s</p><ol>%s</ol><p><em>%s</em></p>", event.TextToHTML(question), strings.Join(items, ""), event.TextToHTML(note))
++	return part
++}
++
++// contactText: a shared contact's name and phone numbers.
++func contactText(contact *waConsumerApplication.ConsumerApplication_ContactMessage) string {
++	transport, err := contact.Decode()
++	if err != nil {
++		return "Contact"
++	}
++	vcardName, phones := parseVCard(transport.GetIntegral().GetVcard())
++	name := cmp.Or(strings.TrimSpace(transport.GetAncillary().GetDisplayName()), vcardName, "Contact")
++	return strings.Join(append([]string{name}, phones...), "\n")
++}
++
++// parseVCard reads the formatted name and the phone numbers of a vCard.
++func parseVCard(vcard string) (name string, phones []string) {
++	// Unfold continuation lines (RFC 6350 §3.2).
++	vcard = strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(vcard)
++	unescape := strings.NewReplacer(`\,`, ",", `\;`, ";", `\n`, " ", `\\`, `\`)
++	for _, line := range strings.Split(vcard, "\n") {
++		key, value, found := strings.Cut(strings.TrimRight(line, "\r"), ":")
++		if !found {
++			continue
++		}
++		key, _, _ = strings.Cut(key, ";")
++		if dot := strings.LastIndexByte(key, '.'); dot >= 0 {
++			key = key[dot+1:] // item1.TEL
++		}
++		value = strings.TrimSpace(unescape.Replace(value))
++		switch strings.ToUpper(key) {
++		case "FN":
++			name = value
++		case "TEL":
++			if value != "" {
++				phones = append(phones, value)
++			}
++		}
++	}
++	return
++}
++
++// instamadilloExtraToMatrix: the parts of encrypted Instagram messages that
++// need no Instagram media download. ok is false for the rest.
++func (mc *MessageConverter) instamadilloExtraToMatrix(ctx context.Context, payload *instamadilloAddMessage.AddMessagePayload) (parts []*bridgev2.ConvertedMessagePart, ok bool) {
++	one := func(part *bridgev2.ConvertedMessagePart) []*bridgev2.ConvertedMessagePart {
++		return []*bridgev2.ConvertedMessagePart{part}
++	}
++	switch content := payload.GetContent().GetAddMessageContent().(type) {
++	case *instamadilloAddMessage.AddMessageContent_Text:
++		return one(mc.WhatsAppTextToMatrix(ctx, &waCommon.MessageText{Text: proto.String(content.Text.GetText())})), true
++	case *instamadilloAddMessage.AddMessageContent_Like:
++		return one(messagePart(event.MsgText, "❤️")), true
++	case *instamadilloAddMessage.AddMessageContent_Link:
++		link := content.Link
++		body := cmp.Or(link.GetText(), link.GetLinkContext().GetLinkURL())
++		part := mc.WhatsAppTextToMatrix(ctx, &waCommon.MessageText{Text: proto.String(body)})
++		if url := link.GetLinkContext().GetLinkURL(); isWebURL(url) {
++			part.Content.BeeperLinkPreviews = []*event.BeeperLinkPreview{{
++				LinkPreview: event.LinkPreview{
++					CanonicalURL: url,
++					Title:        link.GetLinkContext().GetLinkPreviewTitle(),
++					Description:  cmp.Or(link.GetLinkContext().GetLinkSummary(), link.GetLinkContext().GetLinkPreviewBody()),
++				},
++				MatchedURL: url,
++			}}
++		}
++		return one(part), true
++	case *instamadilloAddMessage.AddMessageContent_ReceiverFetchXma:
++		if text := strings.TrimSpace(content.ReceiverFetchXma.GetText()); text != "" {
++			return one(messagePart(event.MsgText, text)), true
++		}
++	case *instamadilloAddMessage.AddMessageContent_Placeholder:
++		switch content.Placeholder.GetPlaceholderType() {
++		case instamadilloAddMessage.Placeholder_PLACEHOLDER_TYPE_NONE:
++			return one(hiddenPart("Placeholder")), true
++		case instamadilloAddMessage.Placeholder_PLACEHOLDER_TYPE_DECRYPTION_FAILURE,
++			instamadilloAddMessage.Placeholder_PLACEHOLDER_TYPE_DEVICE_UNAVAILABLE:
++			return one(messagePart(event.MsgNotice, "This message could not be decrypted. Open the "+appName(ctx)+" to see it.")), true
++		default:
++			return one(messagePart(event.MsgNotice, "This message is not supported here. Open the "+appName(ctx)+" to see it.")), true
++		}
++	case *instamadilloAddMessage.AddMessageContent_Media:
++		// Encrypted Instagram media is not downloaded yet: say what it is.
++		what := "a media message"
++		switch content.Media.GetMedia().(type) {
++		case *instamadilloCoreTypeMedia.Media_StaticPhoto:
++			what = "a photo"
++		case *instamadilloCoreTypeMedia.Media_Video:
++			what = "a video"
++		case *instamadilloCoreTypeMedia.Media_Voice:
++			what = "a voice message"
++		case *instamadilloCoreTypeMedia.Media_Raven:
++			what = "a disappearing photo or video"
++		case *instamadilloCoreTypeMedia.Media_Gif:
++			what = "a GIF"
++		case *instamadilloCoreTypeMedia.Media_AvatarSticker:
++			what = "a sticker"
++		}
++		return one(messagePart(event.MsgNotice, "Sent "+what+". Open the "+appName(ctx)+" to see it.")), true
++	case *instamadilloAddMessage.AddMessageContent_ActionLog:
++		if emoji := content.ActionLog.GetActionLogReaction().GetEmojiUnicode(); emoji != "" {
++			return one(messagePart(event.MsgEmote, "reacted "+emoji)), true
++		}
++		return one(hiddenPart("Action log")), true
++	case *instamadilloAddMessage.AddMessageContent_AdminMessage:
++		// Device notices ("logged in on a new device"); not chat messages.
++		return one(hiddenPart("Admin message")), true
++	}
++	return nil, false
++}
++
++// MetaAdminToMatrix converts an admin message of the encrypted history
++// archive into a notice that reads like the line Messenger shows. actor is
++// the Meta user ID of whoever did it.
++func (mc *MessageConverter) MetaAdminToMatrix(ctx context.Context, actor int64, msg *waArmadilloMiTransportAdminMessage.MiTransportAdminMessage) *bridgev2.ConvertedMessage {
++	part := adminMessagePart(msg, actor, func(id int64) string { return mc.userName(ctx, id) })
++	part.ID = metaid.MakeMessagePartID(0)
++	if part.Content.Mentions == nil {
++		part.Content.Mentions = &event.Mentions{}
++	}
++	return &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{part}}
++}
++
++func (mc *MessageConverter) userName(ctx context.Context, id int64) string {
++	if id != 0 && mc.Bridge != nil {
++		if _, name, err := mc.getBasicUserInfo(ctx, metaid.MakeUserID(id)); err == nil && name != "" {
++			return name
++		}
++	}
++	return "Someone"
++}
++
++func joinNames(names []string) string {
++	switch len(names) {
++	case 0:
++		return "someone"
++	case 1:
++		return names[0]
++	default:
++		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
++	}
++}
++
++func parseUserIDs(ids []string) []int64 {
++	out := make([]int64, 0, len(ids))
++	for _, s := range ids {
++		if id, err := strconv.ParseInt(s, 10, 64); err == nil {
++			out = append(out, id)
++		}
++	}
++	return out
++}
++
++// adminMessagePart is the text of an admin message; name resolves a user
++// ID. Kinds that say nothing to show (or that this code does not know) come
++// back hidden.
++func adminMessagePart(msg *waArmadilloMiTransportAdminMessage.MiTransportAdminMessage, actor int64, name func(int64) string) *bridgev2.ConvertedMessagePart {
++	type M = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage
++	a := name(actor)
++	names := func(ids []int64) string {
++		out := make([]string, len(ids))
++		for i, id := range ids {
++			out[i] = name(id)
++		}
++		return joinNames(out)
++	}
++	theme := func(themeName, emoji string) string {
++		label := strings.TrimSpace(strings.TrimSpace(themeName) + " " + strings.TrimSpace(emoji))
++		if label == "" {
++			return a + " changed the theme"
++		}
++		return a + " changed the theme to " + label
++	}
++	nickname := func(target int64, nick string) string {
++		switch {
++		case nick == "" && target == actor:
++			return a + " cleared their nickname"
++		case nick == "":
++			return a + " cleared the nickname for " + name(target)
++		case target == actor:
++			return a + " set their nickname to " + nick
++		default:
++			return a + " set the nickname for " + name(target) + " to " + nick
++		}
++	}
++	added := func(ids []int64) string { return a + " added " + names(ids) + " to the group" }
++	removed := func(ids []int64) string {
++		if len(ids) == 1 && ids[0] == actor {
++			return a + " left the group"
++		}
++		return a + " removed " + names(ids) + " from the group"
++	}
++	groupName := func(n string) string {
++		if n = strings.TrimSpace(n); n == "" {
++			return a + " removed the group name"
++		}
++		return a + " named the group " + n
++	}
++	emoji := func(e string) string {
++		if e = strings.TrimSpace(e); e == "" {
++			return a + " changed the chat emoji"
++		}
++		return a + " set the chat emoji to " + e
++	}
++	album := func(title string) string {
++		if title = strings.TrimSpace(title); title == "" {
++			return "a shared album"
++		}
++		return "the album \"" + title + "\""
++	}
++
++	var body string
++	switch c := msg.GetContent().(type) {
++	case *M_ChatThemeChanged_:
++		body = theme(c.ChatThemeChanged.GetThemeName(), c.ChatThemeChanged.GetThemeEmoji())
++	case *M_XmatThemeColor_:
++		t := c.XmatThemeColor
++		body = theme(cmp.Or(t.GetThemeNameWithSubtitle(), t.GetAccessibilityLabel()), t.GetThemeEmoji())
++	case *M_NicknameChanged_:
++		target, _ := strconv.ParseInt(c.NicknameChanged.GetTargetUserID(), 10, 64)
++		body = nickname(target, c.NicknameChanged.GetNickname())
++	case *M_XmatThreadNickname_:
++		body = nickname(c.XmatThreadNickname.GetParticipantID(), c.XmatThreadNickname.GetNickname())
++	case *M_GroupParticipantChanged_:
++		ids := parseUserIDs(c.GroupParticipantChanged.GetTargetUserID())
++		switch c.GroupParticipantChanged.GetAction() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged_ADDED:
++			body = added(ids)
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged_REMOVED:
++			body = removed(ids)
++		}
++	case *M_XmatAddParticipants_:
++		body = added(c.XmatAddParticipants.GetParticipantsAdded())
++	case *M_XmatRemoveParticipant_:
++		body = removed([]int64{c.XmatRemoveParticipant.GetRemovedParticipantFbid()})
++	case *M_GroupAdminChanged_:
++		ids := parseUserIDs(c.GroupAdminChanged.GetTargetUserID())
++		switch c.GroupAdminChanged.GetAction() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupAdminChanged_ADDED:
++			body = a + " made " + names(ids) + " an admin"
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupAdminChanged_REMOVED:
++			body = a + " removed " + names(ids) + " as an admin"
++		}
++	case *M_XmatChangeThreadAdmins_:
++		target := []int64{c.XmatChangeThreadAdmins.GetTargetID()}
++		if strings.Contains(strings.ToLower(c.XmatChangeThreadAdmins.GetAdminEvent()), "remove") {
++			body = a + " removed " + names(target) + " as an admin"
++		} else {
++			body = a + " made " + names(target) + " an admin"
++		}
++	case *M_GroupNameChanged_:
++		body = groupName(c.GroupNameChanged.GetGroupName())
++	case *M_XmatChangeThreadName_:
++		body = groupName(c.XmatChangeThreadName.GetNewThreadName())
++	case *M_GroupMembershipAddModeChanged_:
++		switch c.GroupMembershipAddModeChanged.GetMode() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupMembershipAddModeChanged_ALL_MEMBERS:
++			body = a + " allowed all members to add people to the group"
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupMembershipAddModeChanged_ADMINS_ONLY:
++			body = a + " set the group so only admins can add people"
++		}
++	case *M_XmatSetParticipantUpdateMode_:
++		body = a + " changed who can add people to the group"
++	case *M_MessagePinned_:
++		switch c.MessagePinned.GetAction() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_MessagePinned_PINNED:
++			body = a + " pinned a message"
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_MessagePinned_UNPINNED:
++			body = a + " unpinned a message"
++		}
++	case *M_XmatPinMessageV2_:
++		body = a + " pinned a message"
++	case *M_XmatUnpinMessageV2_:
++		body = a + " unpinned a message"
++	case *M_GroupImageChanged_:
++		switch c.GroupImageChanged.GetAction() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupImageChanged_CHANGED:
++			body = a + " changed the group photo"
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupImageChanged_REMOVED:
++			body = a + " removed the group photo"
++		}
++	case *M_QuickReactionChanged_:
++		body = emoji(c.QuickReactionChanged.GetEmojiName())
++	case *M_XmatThreadQuickReaction_:
++		body = emoji(c.XmatThreadQuickReaction.GetThreadQuickReactionEmoji())
++	case *M_IconChanged_:
++		body = emoji(c.IconChanged.GetThreadIcon())
++	case *M_XmatThreadIcon_:
++		body = emoji(c.XmatThreadIcon.GetThreadIcon())
++	case *M_DisappearingSettingChanged_:
++		return disappearingPart(int64(c.DisappearingSettingChanged.GetDisappearingSettingDurationSeconds()))
++	case *M_XmatDisappearingSetting_:
++		return disappearingPart(c.XmatDisappearingSetting.GetDisappearingSettingTime())
++	case *M_LimitSharingChanged_:
++		switch c.LimitSharingChanged.GetSharingType() {
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_LimitSharingChanged_ENABLED:
++			body = a + " turned on limited sharing"
++		case waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_LimitSharingChanged_DISABLED:
++			body = a + " turned off limited sharing"
++		}
++	case *M_XmatMessagingLimitSharing_:
++		body = cmp.Or(strings.TrimSpace(c.XmatMessagingLimitSharing.GetSenderName()), a) + " changed limited sharing"
++	case *M_XmatFriendRequestConfirmedEncrypted_:
++		if other := strings.TrimSpace(c.XmatFriendRequestConfirmedEncrypted.GetOtherUserName()); other != "" {
++			body = "You and " + other + " are now friends on Facebook"
++		} else {
++			body = "You are now friends on Facebook"
++		}
++	case *M_XmatInstantGameEncryptedDynamicCustomUpdate_:
++		if game := strings.TrimSpace(c.XmatInstantGameEncryptedDynamicCustomUpdate.GetGameName()); game != "" {
++			body = cmp.Or(strings.TrimSpace(c.XmatInstantGameEncryptedDynamicCustomUpdate.GetSenderName()), a) + " played " + game
++		}
++	case *M_XmatLinkCta:
++		body = strings.TrimSpace(c.XmatLinkCta.GetLinkCtaXmatPrimaryText())
++	case *M_XmatMagicWords_:
++		m := c.XmatMagicWords
++		switch {
++		case m.GetNewMagicWordCount() > 0 && m.GetMagicWord() != "":
++			body = strings.TrimSpace(a + " added the word effect \"" + m.GetMagicWord() + "\" " + m.GetEmojiEffect())
++		case m.GetRemovedMagicWordCount() > 0:
++			body = a + " removed a word effect"
++		default:
++			body = a + " changed the word effects"
++		}
++	case *M_XmatMessengerSharedAlbumAddition_:
++		s := c.XmatMessengerSharedAlbumAddition
++		if s.GetIsAlbumCreation() {
++			body = a + " created " + album(s.GetAlbumTitle())
++		} else {
++			body = fmt.Sprintf("%s added %s to %s", a, countNoun(s.GetNumOfAttachments(), "item"), album(s.GetAlbumTitle()))
++		}
++	case *M_XmatMessengerSharedAlbumContentRemoval_:
++		s := c.XmatMessengerSharedAlbumContentRemoval
++		body = fmt.Sprintf("%s removed %s from %s", a, countNoun(s.GetRemovedContentCount(), "item"), album(s.GetAlbumTitle()))
++	case *M_XmatMessengerSharedAlbumDeletion_:
++		body = a + " deleted " + album(c.XmatMessengerSharedAlbumDeletion.GetAlbumTitle())
++	case *M_XmatMessengerSharedAlbumRename_:
++		s := c.XmatMessengerSharedAlbumRename
++		body = a + " renamed " + album(s.GetOldAlbumTitle()) + " to \"" + s.GetNewAlbumTitle() + "\""
++	case *M_XmatMessengerSharedAlbum_:
++		body = a + " updated a shared album"
++	case *M_XmatUpdatePayments_:
++		p := c.XmatUpdatePayments
++		body = cmp.Or(strings.TrimSpace(p.GetSenderName()), a) + " sent a payment"
++		if receiver := strings.TrimSpace(p.GetReceiverName()); receiver != "" {
++			body += " to " + receiver
++		}
++		if p.GetAmount() > 0 {
++			body += ": " + strconv.FormatFloat(float64(p.GetAmount()), 'f', -1, 32)
++		}
++	case *M_XmatGroupThreadCreated_:
++		body = a + " created the group"
++	case *M_XmatMessengerMessageReminderSet_:
++		body = a + " set a reminder" + reminderTime(c.XmatMessengerMessageReminderSet.GetScheduledTime(), c.XmatMessengerMessageReminderSet.GetScheduledTimeMS(), " for ")
++	case *M_XmatMessengerMessageReminderTriggered_:
++		body = "Reminder" + reminderTime(c.XmatMessengerMessageReminderTriggered.GetScheduledTime(), c.XmatMessengerMessageReminderTriggered.GetScheduledTimeMS(), ": ")
++	case *M_XmatGenaiRateLimitUpsell:
++		body = strings.TrimSpace(c.XmatGenaiRateLimitUpsell.GetAdminText())
++	case *M_XmatHomebaseActionSummary_:
++		body = strings.TrimSpace(cmp.Or(c.XmatHomebaseActionSummary.GetFullText(), c.XmatHomebaseActionSummary.GetText()))
++	case *M_XmatMessengerChatFontChange_:
++		body = a + " changed the chat font"
++	}
++	if body == "" {
++		return hiddenPart("Admin message")
++	}
++	return messagePart(event.MsgNotice, body)
++}
++
++// Short names for the admin message oneof wrappers.
++type (
++	M_ChatThemeChanged_                            = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_ChatThemeChanged_
++	M_XmatThemeColor_                              = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatThemeColor_
++	M_NicknameChanged_                             = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_NicknameChanged_
++	M_XmatThreadNickname_                          = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatThreadNickname_
++	M_GroupParticipantChanged_                     = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged_
++	M_XmatAddParticipants_                         = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatAddParticipants_
++	M_XmatRemoveParticipant_                       = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatRemoveParticipant_
++	M_GroupAdminChanged_                           = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupAdminChanged_
++	M_XmatChangeThreadAdmins_                      = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatChangeThreadAdmins_
++	M_GroupNameChanged_                            = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupNameChanged_
++	M_XmatChangeThreadName_                        = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatChangeThreadName_
++	M_GroupMembershipAddModeChanged_               = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupMembershipAddModeChanged_
++	M_XmatSetParticipantUpdateMode_                = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatSetParticipantUpdateMode_
++	M_MessagePinned_                               = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_MessagePinned_
++	M_XmatPinMessageV2_                            = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatPinMessageV2_
++	M_XmatUnpinMessageV2_                          = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatUnpinMessageV2_
++	M_GroupImageChanged_                           = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupImageChanged_
++	M_QuickReactionChanged_                        = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_QuickReactionChanged_
++	M_XmatThreadQuickReaction_                     = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatThreadQuickReaction_
++	M_IconChanged_                                 = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_IconChanged_
++	M_XmatThreadIcon_                              = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatThreadIcon_
++	M_DisappearingSettingChanged_                  = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_DisappearingSettingChanged_
++	M_XmatDisappearingSetting_                     = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatDisappearingSetting_
++	M_LimitSharingChanged_                         = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_LimitSharingChanged_
++	M_XmatMessagingLimitSharing_                   = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessagingLimitSharing_
++	M_XmatFriendRequestConfirmedEncrypted_         = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatFriendRequestConfirmedEncrypted_
++	M_XmatInstantGameEncryptedDynamicCustomUpdate_ = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatInstantGameEncryptedDynamicCustomUpdate_
++	M_XmatLinkCta                                  = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatLinkCta
++	M_XmatMagicWords_                              = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMagicWords_
++	M_XmatMessengerSharedAlbumAddition_            = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerSharedAlbumAddition_
++	M_XmatMessengerSharedAlbumContentRemoval_      = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerSharedAlbumContentRemoval_
++	M_XmatMessengerSharedAlbumDeletion_            = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerSharedAlbumDeletion_
++	M_XmatMessengerSharedAlbumRename_              = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerSharedAlbumRename_
++	M_XmatMessengerSharedAlbum_                    = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerSharedAlbum_
++	M_XmatUpdatePayments_                          = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatUpdatePayments_
++	M_XmatGroupThreadCreated_                      = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatGroupThreadCreated_
++	M_XmatMessengerMessageReminderSet_             = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerMessageReminderSet_
++	M_XmatMessengerMessageReminderTriggered_       = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerMessageReminderTriggered_
++	M_XmatGenaiRateLimitUpsell                     = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatGenaiRateLimitUpsell
++	M_XmatHomebaseActionSummary_                   = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatHomebaseActionSummary_
++	M_XmatMessengerChatFontChange_                 = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_XmatMessengerChatFontChange_
++)
++
++func countNoun(n int64, noun string) string {
++	if n == 1 {
++		return "1 " + noun
++	}
++	if n <= 0 {
++		return noun + "s"
++	}
++	return fmt.Sprintf("%d %ss", n, noun)
++}
++
++func reminderTime(text string, ms int64, sep string) string {
++	if text = strings.TrimSpace(text); text != "" {
++		return sep + text
++	}
++	if ms > 0 {
++		return sep + time.UnixMilli(ms).Format("Jan 2, 15:04")
++	}
++	return ""
++}
++
++// disappearingPart: a change to disappearing messages, drawn like the ones
++// the bridge sends for live changes.
++func disappearingPart(seconds int64) *bridgev2.ConvertedMessagePart {
++	timer := time.Duration(max(seconds, 0)) * time.Second
++	timerType := event.DisappearingTypeAfterSend
++	if timer == 0 {
++		timerType = event.DisappearingTypeNone
++	}
++	return &bridgev2.ConvertedMessagePart{
++		Type:    event.EventMessage,
++		Content: bridgev2.DisappearingMessageNotice(timer, false),
++		Extra: map[string]any{
++			"com.beeper.action_message": map[string]any{
++				"type":       "disappearing_timer",
++				"timer":      timer.Milliseconds(),
++				"timer_type": timerType,
++				"implicit":   false,
++			},
++		},
++	}
++}
+diff --git a/pkg/msgconv/oncemsg_test.go b/pkg/msgconv/oncemsg_test.go
+new file mode 100644
+index 0000000..fb0e53f
+--- /dev/null
++++ b/pkg/msgconv/oncemsg_test.go
+@@ -0,0 +1,329 @@
++package msgconv
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/instamadilloAddMessage"
++	"go.mau.fi/whatsmeow/proto/instamadilloCoreTypeMedia"
++	"go.mau.fi/whatsmeow/proto/instamadilloCoreTypeText"
++	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
++	"go.mau.fi/whatsmeow/proto/waArmadilloMiTransportAdminMessage"
++	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
++	"go.mau.fi/whatsmeow/proto/waCommon"
++	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
++	"go.mau.fi/whatsmeow/proto/waMediaTransport"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/event"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix"
++	"go.mau.fi/mautrix-meta/pkg/messagix/types"
++	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
++)
++
++func testCtx(platform types.Platform) context.Context {
++	return context.WithValue(context.Background(), mediadl.ContextKeyFBClient, &messagix.Client{Platform: platform})
++}
++
++func requireOne(t *testing.T, parts []*bridgev2.ConvertedMessagePart) *bridgev2.ConvertedMessagePart {
++	t.Helper()
++	if len(parts) != 1 {
++		t.Fatalf("got %d parts, want 1", len(parts))
++	}
++	return parts[0]
++}
++
++func requireNoTypeName(t *testing.T, parts []*bridgev2.ConvertedMessagePart) {
++	t.Helper()
++	for _, part := range parts {
++		if strings.Contains(part.Content.Body, "*wa") || strings.Contains(part.Content.Body, "Unsupported message (") {
++			t.Errorf("body shows a Go type: %q", part.Content.Body)
++		}
++	}
++}
++
++func TestArmadilloNoteReplyText(t *testing.T) {
++	mc := &MessageConverter{}
++	content := &waArmadilloApplication.Armadillo_Content{
++		Content: &waArmadilloApplication.Armadillo_Content_NoteReplyMessage_{
++			NoteReplyMessage: &waArmadilloApplication.Armadillo_Content_NoteReplyMessage{
++				NoteText: &waCommon.MessageText{Text: proto.String("Off to the beach")},
++				NoteReplyContent: &waArmadilloApplication.Armadillo_Content_NoteReplyMessage_TextContent{
++					TextContent: &waCommon.MessageText{Text: proto.String("Have fun!")},
++				},
++			},
++		},
++	}
++	parts, _ := mc.waArmadilloToMatrix(testCtx(types.Messenger), content)
++	part := requireOne(t, parts)
++	if part.Content.MsgType != event.MsgText {
++		t.Errorf("msgtype %s, want m.text", part.Content.MsgType)
++	}
++	if want := "> Reply to note: Off to the beach\n\nHave fun!"; part.Content.Body != want {
++		t.Errorf("body %q, want %q", part.Content.Body, want)
++	}
++	if !strings.HasPrefix(part.Content.FormattedBody, "<blockquote>Reply to note: Off to the beach</blockquote>") ||
++		!strings.HasSuffix(part.Content.FormattedBody, "Have fun!") {
++		t.Errorf("formatted body %q", part.Content.FormattedBody)
++	}
++}
++
++func TestArmadilloSmallTypes(t *testing.T) {
++	mc := &MessageConverter{}
++	key := &waCommon.MessageKey{ID: proto.String("mid.1")}
++	cases := []struct {
++		name     string
++		content  *waArmadilloApplication.Armadillo_Content
++		msgType  event.MessageType
++		body     string
++		hidden   bool
++		override bool
++	}{
++		{"like", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_CommonSticker_{
++			CommonSticker: &waArmadilloApplication.Armadillo_Content_CommonSticker{StickerType: waArmadilloApplication.Armadillo_Content_CommonSticker_SMALL_LIKE.Enum()},
++		}}, event.MsgText, "👍", false, false},
++		{"screenshot", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_ScreenshotAction_{
++			ScreenshotAction: &waArmadilloApplication.Armadillo_Content_ScreenshotAction{ScreenshotType: waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREENSHOT_IMAGE.Enum()},
++		}}, event.MsgEmote, "took a screenshot", false, false},
++		{"screen recording", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_ScreenshotAction_{
++			ScreenshotAction: &waArmadilloApplication.Armadillo_Content_ScreenshotAction{ScreenshotType: waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREEN_RECORDING.Enum()},
++		}}, event.MsgEmote, "recorded the screen", false, false},
++		{"raven screenshot", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_{
++			RavenActionNotifMessage: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage{Key: key, ActionType: waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_SCREENSHOT.Enum()},
++		}}, event.MsgEmote, "took a screenshot of a disappearing message", false, true},
++		{"raven played", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_{
++			RavenActionNotifMessage: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage{Key: key, ActionType: waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_PLAYED.Enum()},
++		}}, event.MsgNotice, "", true, false},
++		{"payment", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage_{
++			PaymentsTransactionMessage: &waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage{
++				Amount: proto.String("12.50"), Currency: proto.String("USD"),
++				PaymentStatus: waArmadilloApplication.Armadillo_Content_PaymentsTransactionMessage_TRANSFER_COMPLETED.Enum(),
++			},
++		}}, event.MsgNotice, "Payment: 12.50 USD (completed)", false, false},
++		{"verification", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_NetworkVerificationMessage_{
++			NetworkVerificationMessage: &waArmadilloApplication.Armadillo_Content_NetworkVerificationMessage{CodeText: proto.String("Your code is 123456")},
++		}}, event.MsgNotice, "Your code is 123456", false, false},
++		{"unknown content", &waArmadilloApplication.Armadillo_Content{}, event.MsgNotice, "", true, false},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			parts, override := mc.waArmadilloToMatrix(testCtx(types.Messenger), c.content)
++			part := requireOne(t, parts)
++			requireNoTypeName(t, parts)
++			if part.DontBridge != c.hidden {
++				t.Errorf("DontBridge %v, want %v", part.DontBridge, c.hidden)
++			}
++			if (override != nil) != c.override {
++				t.Errorf("reply override %v, want %v", override, c.override)
++			}
++			if part.Content.MsgType != c.msgType {
++				t.Errorf("msgtype %s, want %s", part.Content.MsgType, c.msgType)
++			}
++			if !c.hidden && part.Content.Body != c.body {
++				t.Errorf("body %q, want %q", part.Content.Body, c.body)
++			}
++		})
++	}
++}
++
++func TestArmadilloSearXMA(t *testing.T) {
++	mc := &MessageConverter{}
++	payload, err := proto.Marshal(&waArmadilloXMA.ExtendedContentMessage{MessageText: proto.String("Look at this")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	content := &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_ExtendedMessageContentWithSear{
++		ExtendedMessageContentWithSear: &waArmadilloApplication.Armadillo_Content_ExtendedContentMessageWithSear{Payload: payload},
++	}}
++	parts, _ := mc.waArmadilloToMatrix(testCtx(types.Messenger), content)
++	if body := requireOne(t, parts).Content.Body; body != "Look at this" {
++		t.Errorf("body %q", body)
++	}
++}
++
++func TestUnsupportedHidesTypeName(t *testing.T) {
++	mc := &MessageConverter{}
++	// A Raven message without media is one the bridge cannot show.
++	part, err := mc.waRavenMessageToMatrix(testCtx(types.Instagram), &waArmadilloApplication.Armadillo_Content_RavenMessage{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := "Unsupported message\n\nPlease open in the Instagram app"; part.Content.Body != want {
++		t.Errorf("body %q, want %q", part.Content.Body, want)
++	}
++}
++
++func TestPaymentState(t *testing.T) {
++	for name, want := range map[string]string{
++		"TRANSFER_COMPLETED": "completed", "REQUEST_TRANSFER_FAILED": "failed", "TRANSFER_PENDING_RECIPIENT_VERIFICATION": "pending",
++		"TRANSFER_NO_RECEIVER_CREDENTIAL_NO_RTS_PENDING_CANCELED": "canceled", "TRANSFER_NO_RECEIVER_CREDENTIAL_NO_RTS_PENDING_OTHER": "pending",
++		"TRANSFER_PARTIAL_REFUND": "partially refunded", "TRANSFER_CHARGED_BACK": "charged back", "REQUEST_INITED": "", "TRANSFER_UNAVAILABLE": "unavailable",
++	} {
++		if got := paymentState(name); got != want {
++			t.Errorf("%s: %q, want %q", name, got, want)
++		}
++	}
++}
++
++func TestCallXMA(t *testing.T) {
++	mc := &MessageConverter{}
++	cases := []struct {
++		target   waArmadilloXMA.ExtendedContentMessage_ExtendedContentType
++		title    string
++		subtitle string
++		body     string
++		callType string
++	}{
++		{waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_VIDEO_CALL, "", "", "Missed video call", "video"},
++		{waArmadilloXMA.ExtendedContentMessage_RTC_AUDIO_CALL, "Audio call", "4 min", "Audio call · 4 min", "voice"},
++		{waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_AUDIO_CALL, "Audio call", "", "Missed voice call", "voice"},
++	}
++	for _, c := range cases {
++		xma := &waArmadilloXMA.ExtendedContentMessage{TargetType: c.target.Enum()}
++		if c.title != "" {
++			xma.TitleText = proto.String(c.title)
++		}
++		if c.subtitle != "" {
++			xma.SubtitleText = proto.String(c.subtitle)
++		}
++		part := requireOne(t, mc.waExtendedContentMessageToMatrix(testCtx(types.Messenger), xma))
++		if part.Content.Body != c.body {
++			t.Errorf("%s: body %q, want %q", c.target, part.Content.Body, c.body)
++		}
++		action, _ := part.Extra["com.beeper.action_message"].(map[string]any)
++		if action["type"] != "call" || action["call_type"] != c.callType {
++			t.Errorf("%s: action %v", c.target, action)
++		}
++	}
++}
++
++func TestXMATitleFallback(t *testing.T) {
++	mc := &MessageConverter{}
++	xma := &waArmadilloXMA.ExtendedContentMessage{TitleText: proto.String("Shared a post"), SubtitleText: proto.String("from Jo")}
++	part := requireOne(t, mc.waExtendedContentMessageToMatrix(testCtx(types.Messenger), xma))
++	if part.Content.Body != "Shared a post\nfrom Jo" || part.Content.MsgType != event.MsgText {
++		t.Errorf("got %s %q", part.Content.MsgType, part.Content.Body)
++	}
++}
++
++func TestConsumerContact(t *testing.T) {
++	mc := &MessageConverter{}
++	contact := &waConsumerApplication.ConsumerApplication_ContactMessage{}
++	err := contact.Set(&waMediaTransport.ContactTransport{
++		Integral: &waMediaTransport.ContactTransport_Integral{Contact: &waMediaTransport.ContactTransport_Integral_Vcard{
++			Vcard: "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jo\r\n  Doe\r\nitem1.TEL;type=CELL:+1 555 0100\r\nEND:VCARD",
++		}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	parts := mc.waConsumerToMatrix(testCtx(types.Messenger), &waConsumerApplication.ConsumerApplication_Content{
++		Content: &waConsumerApplication.ConsumerApplication_Content_ContactMessage{ContactMessage: contact},
++	})
++	if body := requireOne(t, parts).Content.Body; body != "Contact: Jo Doe\n+1 555 0100" {
++		t.Errorf("body %q", body)
++	}
++}
++
++func TestConsumerPollAndHidden(t *testing.T) {
++	mc := &MessageConverter{}
++	ctx := testCtx(types.Messenger)
++	parts := mc.waConsumerToMatrix(ctx, &waConsumerApplication.ConsumerApplication_Content{
++		Content: &waConsumerApplication.ConsumerApplication_Content_PollCreationMessage{PollCreationMessage: &waConsumerApplication.ConsumerApplication_PollCreationMessage{
++			Name: proto.String("Lunch?"),
++			Options: []*waConsumerApplication.ConsumerApplication_Option{
++				{OptionName: proto.String("Pho")}, {OptionName: proto.String("Banh mi")},
++			},
++		}},
++	})
++	if body := requireOne(t, parts).Content.Body; body != "Poll: Lunch?\n1. Pho\n2. Banh mi\n\nVote in the Messenger app" {
++		t.Errorf("poll body %q", body)
++	}
++	for _, content := range []*waConsumerApplication.ConsumerApplication_Content{
++		{},
++		{Content: &waConsumerApplication.ConsumerApplication_Content_PollUpdateMessage{PollUpdateMessage: &waConsumerApplication.ConsumerApplication_PollUpdateMessage{}}},
++	} {
++		if part := requireOne(t, mc.waConsumerToMatrix(ctx, content)); !part.DontBridge {
++			t.Errorf("%T shown: %q", content.GetContent(), part.Content.Body)
++		}
++	}
++}
++
++func TestInstagramText(t *testing.T) {
++	mc := &MessageConverter{}
++	ctx := testCtx(types.Instagram)
++	payload := &instamadilloAddMessage.AddMessagePayload{Content: &instamadilloAddMessage.AddMessageContent{
++		AddMessageContent: &instamadilloAddMessage.AddMessageContent_Text{Text: &instamadilloCoreTypeText.Text{Text: proto.String("hi there")}},
++	}}
++	parts, _ := mc.instamadilloToMatrix(ctx, payload)
++	if body := requireOne(t, parts).Content.Body; body != "hi there" {
++		t.Errorf("body %q", body)
++	}
++	payload.Content.AddMessageContent = &instamadilloAddMessage.AddMessageContent_Media{Media: &instamadilloCoreTypeMedia.Media{
++		Media: &instamadilloCoreTypeMedia.Media_Voice{Voice: &instamadilloCoreTypeMedia.Voice{}},
++	}}
++	parts, _ = mc.instamadilloToMatrix(ctx, payload)
++	if body := requireOne(t, parts).Content.Body; body != "Sent a voice message. Open the Instagram app to see it." {
++		t.Errorf("media body %q", body)
++	}
++}
++
++func TestAdminMessages(t *testing.T) {
++	names := map[int64]string{1: "An", 2: "Binh", 3: "Chi"}
++	name := func(id int64) string { return names[id] }
++	type M = waArmadilloMiTransportAdminMessage.MiTransportAdminMessage
++	cases := []struct {
++		msg  *M
++		body string
++	}{
++		{&M{Content: &M_ChatThemeChanged_{ChatThemeChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_ChatThemeChanged{
++			ThemeName: proto.String("Lo-fi"), ThemeEmoji: proto.String("🎧"),
++		}}}, "An changed the theme to Lo-fi 🎧"},
++		{&M{Content: &M_NicknameChanged_{NicknameChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_NicknameChanged{
++			TargetUserID: proto.String("2"), Nickname: proto.String("Bee"),
++		}}}, "An set the nickname for Binh to Bee"},
++		{&M{Content: &M_GroupParticipantChanged_{GroupParticipantChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged{
++			TargetUserID: []string{"2", "3"}, Action: waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged_ADDED.Enum(),
++		}}}, "An added Binh and Chi to the group"},
++		{&M{Content: &M_GroupParticipantChanged_{GroupParticipantChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged{
++			TargetUserID: []string{"1"}, Action: waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupParticipantChanged_REMOVED.Enum(),
++		}}}, "An left the group"},
++		{&M{Content: &M_GroupNameChanged_{GroupNameChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_GroupNameChanged{
++			GroupName: proto.String("Weekend"),
++		}}}, "An named the group Weekend"},
++		{&M{Content: &M_MessagePinned_{MessagePinned: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_MessagePinned{
++			Action: waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_MessagePinned_PINNED.Enum(),
++		}}}, "An pinned a message"},
++	}
++	for _, c := range cases {
++		part := adminMessagePart(c.msg, 1, name)
++		if part.DontBridge || part.Content.Body != c.body {
++			t.Errorf("%T: got %q (hidden %v), want %q", c.msg.GetContent(), part.Content.Body, part.DontBridge, c.body)
++		}
++	}
++	if part := adminMessagePart(&M{}, 1, name); !part.DontBridge {
++		t.Errorf("empty admin message shown: %q", part.Content.Body)
++	}
++	part := adminMessagePart(&M{Content: &M_DisappearingSettingChanged_{DisappearingSettingChanged: &waArmadilloMiTransportAdminMessage.MiTransportAdminMessage_DisappearingSettingChanged{
++		DisappearingSettingDurationSeconds: proto.Int32(86400),
++	}}}, 1, name)
++	if action, _ := part.Extra["com.beeper.action_message"].(map[string]any); action["type"] != "disappearing_timer" {
++		t.Errorf("disappearing: %v", part.Extra)
++	}
++}
++
++func TestUnknownFields(t *testing.T) {
++	content := &waArmadilloApplication.Armadillo_Content{}
++	unknown := protowire.AppendTag(nil, 99, protowire.BytesType)
++	unknown = protowire.AppendBytes(unknown, []byte{1, 2})
++	content.ProtoReflect().SetUnknown(unknown)
++	if got := unknownFields(content); len(got) != 1 || got[0] != 99 {
++		t.Errorf("unknown fields %v, want [99]", got)
++	}
++	if got := unknownFields((*waArmadilloApplication.Armadillo_Content)(nil)); got != nil {
++		t.Errorf("nil message: %v", got)
++	}
++}

@@ -1,0 +1,285 @@
+Push typing and read receipts to appservices (MSC2409).
+
+Continuwuity only sends EDUs over federation, so appservices registered with
+`receive_ephemeral: true` (`de.sorunome.msc2409.push_ephemeral`) never get
+`m.typing` or `m.receipt`, and bridges cannot pass them on to the networks.
+
+- sending: `send_edu_appservices` queues a client-format ephemeral event for
+  every appservice that wants them and is interested in the room (room or
+  alias namespace matches, or its bot or one of its users is a member).
+- typing: every change pushes the room's whole `m.typing` event (who is
+  typing now), for local and remote users alike.
+- read receipts: every public `m.read` receipt is pushed as `m.receipt`;
+  private receipts (`m.read.private`) never reach `readreceipt_update`.
+- appservice transactions that carry ephemeral events mix the queue keys into
+  the txn_id, so the same typing state sent twice is not dropped as a replay.
+
+diff --git a/src/service/rooms/read_receipt/mod.rs b/src/service/rooms/read_receipt/mod.rs
+index 10301a6..149f9c9 100644
+--- a/src/service/rooms/read_receipt/mod.rs
++++ b/src/service/rooms/read_receipt/mod.rs
+@@ -21,7 +21,7 @@
+ };
+ 
+ use self::data::{Data, ReceiptItem};
+-use crate::{Dep, rooms, sync};
++use crate::{Dep, rooms, sending, sending::EduBuf, sync};
+ 
+ pub struct Service {
+ 	services: Services,
+@@ -29,6 +29,7 @@ pub struct Service {
+ }
+ 
+ struct Services {
++	sending: Dep<sending::Service>,
+ 	short: Dep<rooms::short::Service>,
+ 	sync: Dep<sync::Service>,
+ 	timeline: Dep<rooms::timeline::Service>,
+@@ -38,6 +39,7 @@ impl crate::Service for Service {
+ 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
+ 		Ok(Arc::new(Self {
+ 			services: Services {
++				sending: args.depend::<sending::Service>("sending"),
+ 				short: args.depend::<rooms::short::Service>("rooms::short"),
+ 				sync: args.depend::<sync::Service>("sync"),
+ 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
+@@ -59,6 +61,15 @@ pub async fn readreceipt_update(
+ 	) {
+ 		self.db.readreceipt_update(user_id, room_id, event).await;
+ 		self.services.sync.wake_all_joined(room_id).await;
++
++		// Appservices that want ephemeral events (MSC2409) get the receipt as
++		// it is; federation reads receipts back from the database instead.
++		// Private receipts (m.read.private) never come through here.
++		let mut buf = EduBuf::new();
++		serde_json::to_writer(&mut buf, event).expect("Serialized m.receipt event");
++		if let Err(e) = self.services.sending.send_edu_appservices(room_id, buf).await {
++			warn!(%room_id, "Failed to queue read receipt for appservices: {e}");
++		}
+ 	}
+ 
+ 	/// Gets the latest private read receipt from the user in the room
+diff --git a/src/service/rooms/typing/mod.rs b/src/service/rooms/typing/mod.rs
+index 6a3562c..0549990 100644
+--- a/src/service/rooms/typing/mod.rs
++++ b/src/service/rooms/typing/mod.rs
+@@ -3,12 +3,16 @@
+ use conduwuit::{
+ 	Result, Server, debug_info,
+ 	utils::{self, IterStream},
++	warn,
+ };
+ use futures::StreamExt;
+ use ruma::{
+ 	OwnedRoomId, OwnedUserId, RoomId, UserId,
+ 	api::federation::transactions::edu::{Edu, TypingContent},
+-	events::{SyncEphemeralRoomEvent, typing::TypingEventContent},
++	events::{
++		SyncEphemeralRoomEvent,
++		typing::{TypingEvent, TypingEventContent},
++	},
+ };
+ use tokio::sync::RwLock;
+ 
+@@ -73,6 +77,9 @@ pub async fn typing_add(
+ 
+ 		self.services.sync.wake_all_joined(room_id).await;
+ 
++		// update appservices
++		self.appservice_send(room_id).await;
++
+ 		// update federation
+ 		if self.services.globals.user_is_local(user_id) {
+ 			self.federation_send(room_id, user_id, true).await?;
+@@ -99,6 +106,9 @@ pub async fn typing_remove(&self, user_id: &UserId, room_id: &RoomId) -> Result<
+ 
+ 		self.services.sync.wake_all_joined(room_id).await;
+ 
++		// update appservices
++		self.appservice_send(room_id).await;
++
+ 		// update federation
+ 		if self.services.globals.user_is_local(user_id) {
+ 			self.federation_send(room_id, user_id, false).await?;
+@@ -149,6 +159,11 @@ async fn typings_maintain(&self, room_id: &RoomId) -> Result<()> {
+ 			}
+ 		}
+ 
++		// update appservices, once the typing lock above is released
++		if !removable.is_empty() {
++			self.appservice_send(room_id).await;
++		}
++
+ 		Ok(())
+ 	}
+ 
+@@ -202,6 +217,28 @@ pub async fn typings_event_for_user(
+ 		Ok(SyncEphemeralRoomEvent::new(TypingEventContent::new(user_ids)))
+ 	}
+ 
++	/// Tells appservices that want ephemeral events (MSC2409) who is typing in
++	/// the room now. Federation gets one EDU per user; an appservice gets the
++	/// room's whole `m.typing` event, as a client would.
++	async fn appservice_send(&self, room_id: &RoomId) {
++		let user_ids: Vec<OwnedUserId> = self
++			.typing
++			.read()
++			.await
++			.get(room_id)
++			.map(|users| users.keys().cloned().collect())
++			.unwrap_or_default();
++
++		let event = TypingEvent::new(room_id.to_owned(), TypingEventContent::new(user_ids));
++
++		let mut buf = EduBuf::new();
++		serde_json::to_writer(&mut buf, &event).expect("Serialized m.typing event");
++
++		if let Err(e) = self.services.sending.send_edu_appservices(room_id, buf).await {
++			warn!(%room_id, "Failed to queue typing for appservices: {e}");
++		}
++	}
++
+ 	async fn federation_send(
+ 		&self,
+ 		room_id: &RoomId,
+diff --git a/src/service/sending/mod.rs b/src/service/sending/mod.rs
+index a6c971a..df9f802 100644
+--- a/src/service/sending/mod.rs
++++ b/src/service/sending/mod.rs
+@@ -36,7 +36,9 @@
+ 	sender::{EDU_LIMIT, PDU_LIMIT},
+ };
+ use crate::{
+-	Dep, account_data, client,
++	Dep, account_data,
++	appservice::RegistrationInfo,
++	client,
+ 	federation::{self, FederationPathBuilderInput},
+ 	globals, presence, pusher,
+ 	rooms::{self, timeline::RawPduId},
+@@ -53,6 +55,7 @@ pub struct Service {
+ struct Services {
+ 	client: Dep<client::Service>,
+ 	globals: Dep<globals::Service>,
++	alias: Dep<rooms::alias::Service>,
+ 	state_cache: Dep<rooms::state_cache::Service>,
+ 	user: Dep<rooms::user::Service>,
+ 	users: Dep<users::Service>,
+@@ -96,6 +99,7 @@ fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
+ 			services: Services {
+ 				client: args.depend::<client::Service>("client"),
+ 				globals: args.depend::<globals::Service>("globals"),
++				alias: args.depend::<rooms::alias::Service>("rooms::alias"),
+ 				state_cache: args.depend::<rooms::state_cache::Service>("rooms::state_cache"),
+ 				user: args.depend::<rooms::user::Service>("rooms::user"),
+ 				users: args.depend::<users::Service>("users"),
+@@ -261,6 +265,68 @@ pub async fn send_edu_servers<S>(&self, servers: S, serialized: EduBuf) -> Resul
+ 		Ok(())
+ 	}
+ 
++	/// Queues an ephemeral event (MSC2409: `m.typing`, `m.receipt`) for every
++	/// appservice that asked for them (`receive_ephemeral`) and is interested
++	/// in the room. `serialized` is the client-format event, with `type`,
++	/// `room_id` and `content`, as it appears in the transaction's
++	/// `ephemeral` list.
++	#[tracing::instrument(skip(self, room_id, serialized), level = "debug")]
++	pub async fn send_edu_appservices(&self, room_id: &RoomId, serialized: EduBuf) -> Result {
++		let appservices: Vec<RegistrationInfo> = self
++			.services
++			.appservice
++			.read()
++			.await
++			.values()
++			.filter(|appservice| appservice.registration.receive_ephemeral)
++			.cloned()
++			.collect();
++
++		let mut requests = Vec::new();
++		for appservice in appservices {
++			if self.appservice_wants_room(&appservice, room_id).await {
++				requests.push((
++					Destination::Appservice(appservice.registration.id),
++					SendingEvent::Edu(serialized.clone()),
++				));
++			}
++		}
++
++		if requests.is_empty() {
++			return Ok(());
++		}
++
++		let _cork = self.db.db.cork();
++		let keys = self.db.queue_requests(requests.iter().map(|(o, e)| (e, o)));
++
++		for ((dest, event), queue_id) in requests.into_iter().zip(keys) {
++			self.dispatch(Msg { dest, event, queue_id })?;
++		}
++
++		Ok(())
++	}
++
++	/// Whether an appservice is interested in a room: its room namespace or
++	/// one of its alias namespaces matches the room, or its bot or one of its
++	/// users is a member.
++	async fn appservice_wants_room(&self, appservice: &RegistrationInfo, room_id: &RoomId) -> bool {
++		if appservice.rooms.is_match(room_id.as_str())
++			|| self
++				.services
++				.state_cache
++				.appservice_in_room(room_id, appservice)
++				.await
++		{
++			return true;
++		}
++
++		self.services
++			.alias
++			.local_aliases_for_room(room_id)
++			.ready_any(|alias| appservice.aliases.is_match(alias.as_str()))
++			.await
++	}
++
+ 	#[tracing::instrument(skip(self, room_id), level = "debug")]
+ 	pub async fn flush_room(&self, room_id: &RoomId) -> Result<()> {
+ 		let servers = self
+diff --git a/src/service/sending/sender.rs b/src/service/sending/sender.rs
+index 383891d..904c70a 100644
+--- a/src/service/sending/sender.rs
++++ b/src/service/sending/sender.rs
+@@ -816,11 +816,31 @@ async fn send_events_dest_appservice(
+ 			}
+ 		}
+ 
+-		let txn_hash = calculate_hash(events.iter().filter_map(|e| match e {
+-			| SendingEvent::Edu(b) => Some(&**b),
+-			| SendingEvent::Pdu(b) => Some(b.as_ref()),
+-			| SendingEvent::Flush => None,
+-		}));
++		// Ephemeral events carry no ID of their own: the same typing state
++		// sent twice would hash to the same txn_id, and the appservice would
++		// drop the second transaction as a replay. Mix in the queue keys,
++		// which are unique per queued event and stay the same when this
++		// transaction is retried (the active requests are exactly its events).
++		let queue_keys: Vec<Vec<u8>> = if edu_jsons.is_empty() {
++			Vec::new()
++		} else {
++			self.db
++				.active_requests_for(&Destination::Appservice(id.clone()))
++				.map(|(key, _)| key)
++				.collect()
++				.await
++		};
++
++		let txn_hash = calculate_hash(
++			events
++				.iter()
++				.filter_map(|e| match e {
++					| SendingEvent::Edu(b) => Some(&**b),
++					| SendingEvent::Pdu(b) => Some(b.as_ref()),
++					| SendingEvent::Flush => None,
++				})
++				.chain(queue_keys.iter().map(Vec::as_slice)),
++		);
+ 
+ 		let txn_id = &*URL_SAFE_NO_PAD.encode(txn_hash);
+ 

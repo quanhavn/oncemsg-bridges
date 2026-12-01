@@ -1,0 +1,59 @@
+Allocate short state keys atomically.
+
+`short::get_or_create_shortstatekey` read the (event type, state key) ->
+short ID mapping, and on a miss allocated a new ID and wrote it. Callers
+hold only their own room's state lock, so two rooms that needed the same
+new key at once (the first membership of a new user or puppet, invited to
+several rooms in parallel) both missed, both allocated, and the last write
+won. The other room kept its state event under an ID that lookups by
+(type, state key) never find again:
+
+- `/state` still lists the event, `/state/{type}/{key}` returns 404;
+- auth sees no membership, so the invitee's join is rejected with
+  "Event is not authorized" (and stays rejected on retry), and a creator
+  whose join landed under the lost ID gets 403 from createRoom.
+
+Seen as 403s when bridges or a seeding script create many rooms at once;
+one at a time it never happens. Upstream main (2026-11-28) still has it.
+
+Fix: on a miss, take a service-wide lock, look again, and only then
+allocate. The lock is only taken for keys that do not exist yet.
+
+diff --git a/src/service/rooms/short/mod.rs b/src/service/rooms/short/mod.rs
+index 53d70fe85..28deabce3 100644
+--- a/src/service/rooms/short/mod.rs
++++ b/src/service/rooms/short/mod.rs
+@@ -20,6 +20,9 @@
+ pub struct Service {
+ 	db: Data,
+ 	services: Services,
++	/// Held while a new short state key is allocated, so two rooms that need
++	/// the same new (event type, state key) at once get the same short ID.
++	shortstatekey_create: tokio::sync::Mutex<()>,
+ }
+ 
+ struct Data {
+@@ -51,6 +54,7 @@ fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
+ 			services: Services {
+ 				globals: args.depend::<globals::Service>("globals"),
+ 			},
++			shortstatekey_create: tokio::sync::Mutex::new(()),
+ 		}))
+ 	}
+ 
+@@ -125,6 +129,15 @@ pub async fn get_or_create_shortstatekey(
+ 			return shortstatekey;
+ 		}
+ 
++		// Callers only hold their own room's lock, so another room may be
++		// creating the same key right now. Without this, both would allocate an
++		// ID, the last write would win, and the other room's state event would
++		// sit under an ID that lookups by (type, state key) never find.
++		let _create = self.shortstatekey_create.lock().await;
++		if let Ok(shortstatekey) = self.get_shortstatekey(event_type, state_key).await {
++			return shortstatekey;
++		}
++
+ 		let key = (event_type, state_key);
+ 		let shortstatekey = self.services.globals.next_count().unwrap();
+ 		debug_assert!(size_of_val(&shortstatekey) == BUFSIZE, "buffer requirement changed");

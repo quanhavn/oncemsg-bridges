@@ -1,0 +1,5 @@
+/oncemsg-bridges
+*.db
+*.db-shm
+*.db-wal
+*.log

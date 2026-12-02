@@ -19,8 +19,9 @@ Included networks:
 | `twitter` | [mautrix/twitter](https://github.com/mautrix/twitter) |
 | `signal` | [mautrix/signal](https://github.com/mautrix/signal), only with `-tags signal` (needs `libsignal_ffi`) |
 
-The exact upstream versions are pinned in `go.mod` / `go.sum`. The upstream code is used
-unmodified. This module only contains the glue in `main.go`, `networks.go`, `signal.go` and `host.go`.
+The exact upstream versions are pinned in `go.mod` / `go.sum`. This module contains the glue
+(`main.go`, `networks.go`, `signal.go`, `host.go`, `deleteportals.go`); the upstream code is
+used as released, except for the patches listed under [Patches](#patches).
 
 ## Usage
 
@@ -73,6 +74,22 @@ LIBRARY_PATH=/path/to/libsignal/target/release CGO_ENABLED=1 go build -tags "goo
 Go does not inherit `replace` directives from dependencies, so `go.mod` repeats the
 bridges' own replaces (`beeper/req`, `beeper/slackgo`). When you update the bridges,
 copy any new replaces as well (`scripts/build-bridges.sh --update` in the OnceMsg repo does this).
+In the OnceMsg repo the "Sidecar updates" workflow runs that daily and opens a PR
+when a bridge has a new release, so versions only change after review.
+
+## Patches
+
+OnceMsg builds some upstream code with small fixes on top. Every patch it ships is in
+`patches/<project>/`, applied in lexical order with `git apply` to a clean checkout:
+
+| directory | applied to | upstream version |
+|---|---|---|
+| `patches/meta/` | [mautrix/meta](https://github.com/mautrix/meta), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-meta=<patched checkout>` |
+| `patches/discord/` | [mautrix/discord](https://github.com/mautrix/discord), shipped as its own `mautrix-discord` binary | `DISCORD_BRANCH` / `DISCORD_COMMIT` in `versions.env` |
+| `patches/continuwuity/` | [Continuwuity](https://forgejo.ellis.link/continuwuation/continuwuity) (Apache-2.0), the homeserver | `CONTINUWUITY_REF` in `versions.env` |
+
+`versions.env` is a copy of the pins OnceMsg builds from, so each release's binaries can be rebuilt
+from this repository plus the upstream sources.
 
 ## License
 

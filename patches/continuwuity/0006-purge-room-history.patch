@@ -1,0 +1,151 @@
+diff --git a/src/admin/room/commands.rs b/src/admin/room/commands.rs
+index 50849186b..1cbcf0f21 100644
+--- a/src/admin/room/commands.rs
++++ b/src/admin/room/commands.rs
+@@ -77,6 +77,19 @@ pub(super) async fn list_rooms(
+ 			.await
+ 	}
+ 
++	pub(super) async fn purge_history(&self, room_id: OwnedRoomId, before: Option<u64>) -> Result {
++		let before = before.unwrap_or(u64::MAX);
++		let purged = self
++			.services
++			.rooms
++			.timeline
++			.purge_history(&room_id, before)
++			.await?;
++
++		self.write_str(&format!("Purged {purged} events from {room_id}."))
++			.await
++	}
++
+ 	pub(super) async fn exists(&self, room_id: OwnedRoomId) -> Result {
+ 		let result = self.services.rooms.metadata.exists(&room_id).await;
+ 
+diff --git a/src/admin/room/mod.rs b/src/admin/room/mod.rs
+index 5878cc852..41dd6a06b 100644
+--- a/src/admin/room/mod.rs
++++ b/src/admin/room/mod.rs
+@@ -60,4 +60,17 @@ pub enum RoomCommand {
+ 	Exists {
+ 		room_id: OwnedRoomId,
+ 	},
++
++	/// Delete a room's message history from this server's database. State
++	/// events (members, name, power levels...) and the room's latest events
++	/// stay. Other servers keep their copies. Run `query raw compact` after
++	/// to give the space back to the disk.
++	PurgeHistory {
++		room_id: OwnedRoomId,
++
++		/// Only events sent before this time, in milliseconds since the
++		/// Unix epoch. All of them when left out.
++		#[arg(long)]
++		before: Option<u64>,
++	},
+ }
+diff --git a/src/service/rooms/timeline/data.rs b/src/service/rooms/timeline/data.rs
+index 560bbae84..3a0066875 100644
+--- a/src/service/rooms/timeline/data.rs
++++ b/src/service/rooms/timeline/data.rs
+@@ -219,6 +219,13 @@ pub(super) fn prepend_backfill_pdu(
+ 		self.eventid_outlierpdu.remove(event_id);
+ 	}
+ 
++	/// Deletes a timeline pdu for good (see `purge_history`).
++	pub(super) fn remove_pdu(&self, pdu_id: &RawPduId, event_id: &EventId) {
++		self.pduid_pdu.remove(pdu_id);
++		self.eventid_pduid.remove(event_id);
++		self.eventid_outlierpdu.remove(event_id);
++	}
++
+ 	/// Removes a pdu and creates a new one with the same id.
+ 	pub(super) async fn replace_pdu(
+ 		&self,
+diff --git a/src/service/rooms/timeline/mod.rs b/src/service/rooms/timeline/mod.rs
+index 715d52855..edba92dfd 100644
+--- a/src/service/rooms/timeline/mod.rs
++++ b/src/service/rooms/timeline/mod.rs
+@@ -4,6 +4,7 @@
+ mod create;
+ mod data;
+ mod helpers;
++mod purge;
+ mod redact;
+ 
+ use std::{fmt::Write, sync::Arc};
+diff --git a/src/service/rooms/timeline/purge.rs b/src/service/rooms/timeline/purge.rs
+new file mode 100644
+index 000000000..53574af84
+--- /dev/null
++++ b/src/service/rooms/timeline/purge.rs
+@@ -0,0 +1,69 @@
++use std::collections::HashSet;
++
++use conduwuit_core::{
++	Result,
++	matrix::{
++		event::Event,
++		pdu::{PduId, RawPduId},
++	},
++	warn,
++};
++use futures::{StreamExt, future::ready};
++use ruma::{OwnedEventId, RoomId, events::room::encrypted::Relation};
++
++use super::{ExtractBody, ExtractRelatesTo};
++
++impl super::Service {
++	/// Delete a room's message history: every non-state event sent before
++	/// `before` (milliseconds since the epoch). State events and the room's
++	/// forward extremities stay, so the room's current state and the events
++	/// new ones build on are untouched. Returns how many events went.
++	///
++	/// Meant for a server that keeps its own copy of chats, e.g. one that
++	/// only serves bridges, to free disk space. Other servers in the room
++	/// keep their copies.
++	#[tracing::instrument(skip(self), level = "info")]
++	pub async fn purge_history(&self, room_id: &RoomId, before: u64) -> Result<usize> {
++		let _lock = self.mutex_insert.lock(room_id.as_str()).await;
++		let shortroomid = self.services.short.get_shortroomid(room_id).await?;
++		let keep: HashSet<OwnedEventId> = self
++			.services
++			.state
++			.get_forward_extremities(room_id)
++			.collect()
++			.await;
++
++		let doomed: Vec<_> = self
++			.all_pdus(room_id)
++			.filter(|(_, pdu)| {
++				ready(
++					pdu.state_key.is_none()
++						&& u64::from(pdu.origin_server_ts) < before
++						&& !keep.contains(&pdu.event_id),
++				)
++			})
++			.collect()
++			.await;
++
++		for (count, pdu) in &doomed {
++			let pdu_id: RawPduId = PduId { shortroomid, shorteventid: *count }.into();
++			if let Ok(ExtractBody { body: Some(body) }) = pdu.get_content::<ExtractBody>() {
++				self.services.search.deindex_pdu(shortroomid, &pdu_id, &body);
++			}
++			// So a kept thread root doesn't keep showing a deleted reply.
++			if let Ok(ExtractRelatesTo { relates_to: Relation::Thread(thread) }) =
++				pdu.get_content::<ExtractRelatesTo>()
++			{
++				self.services
++					.threads
++					.remove_from_thread(&thread.event_id, pdu)
++					.await
++					.inspect_err(|e| warn!("Failed to remove purged event from thread: {e:?}"))
++					.ok();
++			}
++			self.db.remove_pdu(&pdu_id, pdu.event_id());
++		}
++
++		Ok(doomed.len())
++	}
++}

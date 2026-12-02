@@ -1,0 +1,72 @@
+diff --git a/src/admin/room/commands.rs b/src/admin/room/commands.rs
+index 1cbcf0f21..777641d13 100644
+--- a/src/admin/room/commands.rs
++++ b/src/admin/room/commands.rs
+@@ -77,17 +77,34 @@ pub(super) async fn list_rooms(
+ 			.await
+ 	}
+ 
+-	pub(super) async fn purge_history(&self, room_id: OwnedRoomId, before: Option<u64>) -> Result {
++	pub(super) async fn purge_history(
++		&self,
++		room_ids: Vec<OwnedRoomId>,
++		before: Option<u64>,
++	) -> Result {
+ 		let before = before.unwrap_or(u64::MAX);
+-		let purged = self
+-			.services
+-			.rooms
+-			.timeline
+-			.purge_history(&room_id, before)
+-			.await?;
++		let mut purged: usize = 0;
++		let mut failed = Vec::new();
++		for room_id in &room_ids {
++			match self
++				.services
++				.rooms
++				.timeline
++				.purge_history(room_id, before)
++				.await
++			{
++				| Ok(count) => purged = purged.saturating_add(count),
++				| Err(e) => failed.push(format!("{room_id}: {e}")),
++			}
++		}
+ 
+-		self.write_str(&format!("Purged {purged} events from {room_id}."))
+-			.await
++		let done = room_ids.len().saturating_sub(failed.len());
++		let mut reply = format!("Purged {purged} events from {done} of {} rooms.", room_ids.len());
++		for line in failed {
++			reply.push_str("\nFailed: ");
++			reply.push_str(&line);
++		}
++		self.write_str(&reply).await
+ 	}
+ 
+ 	pub(super) async fn exists(&self, room_id: OwnedRoomId) -> Result {
+diff --git a/src/admin/room/mod.rs b/src/admin/room/mod.rs
+index 41dd6a06b..84e03b966 100644
+--- a/src/admin/room/mod.rs
++++ b/src/admin/room/mod.rs
+@@ -61,12 +61,14 @@ pub enum RoomCommand {
+ 		room_id: OwnedRoomId,
+ 	},
+ 
+-	/// Delete a room's message history from this server's database. State
+-	/// events (members, name, power levels...) and the room's latest events
+-	/// stay. Other servers keep their copies. Run `query raw compact` after
+-	/// to give the space back to the disk.
++	/// Delete the message history of one or more rooms from this server's
++	/// database. State events (members, name, power levels...) and each
++	/// room's latest events stay. Other servers keep their copies. Run
++	/// `query raw compact` after to give the space back to the disk.
+ 	PurgeHistory {
+-		room_id: OwnedRoomId,
++		/// The rooms; one that fails is reported and the rest still go.
++		#[arg(required = true)]
++		room_ids: Vec<OwnedRoomId>,
+ 
+ 		/// Only events sent before this time, in milliseconds since the
+ 		/// Unix epoch. All of them when left out.

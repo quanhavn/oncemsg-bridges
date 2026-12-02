@@ -1,0 +1,79 @@
+--- a/src/service/rooms/timeline/backfill.rs
++++ b/src/service/rooms/timeline/backfill.rs
+@@ -459,6 +459,14 @@
+ 				.short
+ 				.get_or_create_shorteventid(&pdu.event_id)
+ 				.await;
++
++			// Record the room state at this event, as a normal append does.
++			// /sync looks up the state at the first event after the client's
++			// last sync; without it the whole room is left out of that sync
++			// and the client never receives these messages.
++			if pdu.state_key.is_none() {
++				self.services.state.append_to_state(&pdu, room_id).await?;
++			}
+ 
+ 			let (pdu_id, count_for_rel) = if use_forward {
+ 				let c = self.services.globals.next_count()?;
+--- a/src/api/client/sync/v3/joined.rs
++++ b/src/api/client/sync/v3/joined.rs
+@@ -471,31 +471,34 @@ async fn fetch_shortstatehashes(
+ 					.ignore_err();
+ 			}
+ 
+-			match pdus.next().await {
+-				| Some((_, pdu_after_last_sync_end)) => {
+-					trace!(?pdu_after_last_sync_end.event_id, "pdu at last sync end");
+-
+-					if pdu_after_last_sync_end.kind == RoomCreate {
+-						// Room create events have no previous state
+-						None
+-					} else {
+-						Some(
+-							services
+-								.rooms
+-								.state_accessor
+-								.pdu_shortstatehash(&pdu_after_last_sync_end.event_id)
+-								.await
+-								.map_err(|err| {
+-									err!("Last sync end PDU has no shortstatehash: {err}")
+-								}),
+-						)
+-					}
+-				},
+-				| None => {
+-					// No events have been sent since the last sync, or we just
+-					// joined this room
+-					None
+-				},
++			// Messages a bridge batch-sent before the fix in 0007 have no
++			// recorded state. Only messages lack it, so the state at such an
++			// event is the state at the next event that has one (or the
++			// current state when none follows).
++			loop {
++				match pdus.next().await {
++					| Some((_, pdu_after_last_sync_end)) => {
++						trace!(?pdu_after_last_sync_end.event_id, "pdu at last sync end");
++
++						if pdu_after_last_sync_end.kind == RoomCreate {
++							// Room create events have no previous state
++							break None;
++						}
++						if let Ok(hash) = services
++							.rooms
++							.state_accessor
++							.pdu_shortstatehash(&pdu_after_last_sync_end.event_id)
++							.await
++						{
++							break Some(Ok::<_, conduwuit::Error>(hash));
++						}
++					},
++					| None => {
++						// No events have been sent since the last sync, or we just
++						// joined this room
++						break None;
++					},
++				}
+ 			}
+ 		}))
+ 		.await

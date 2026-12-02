@@ -1,0 +1,183 @@
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index c3a081b..7b84aa3 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -195,6 +195,7 @@ func (m *MetaClient) Connect(ctx context.Context) {
+ 		return
+ 	}
+ 	defer m.connectLock.Unlock()
++	go m.fillEncryptedChats(m.UserLogin.Log.WithContext(m.Main.Bridge.BackgroundCtx))
+ 	m.connect(ctx)
+ }
+ 
+diff --git a/pkg/connector/history.go b/pkg/connector/history.go
+index d5f666d..bcd5e91 100644
+--- a/pkg/connector/history.go
++++ b/pkg/connector/history.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"slices"
+ 	"strconv"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/rs/zerolog"
+@@ -85,6 +86,101 @@ func (m *MetaClient) queueEncryptedBackfill(ctx context.Context) error {
+ 	return nil
+ }
+ 
++// backgroundFillCount is how many messages the background fill fetches for a
++// chat: enough for the chat list's last message and a first screen, about one
++// Messenger history response. Opening the chat and scrolling up fetches more.
++const backgroundFillCount = 20
++
++// backgroundFillKey marks a context as the background fill.
++type backgroundFillKey struct{}
++
++// backgroundFillMaxTimeouts stops the background fill after this many fetches
++// in a row that ran into the backfill timeout (Meta not answering, which
++// happens for a while after connecting).
++const backgroundFillMaxTimeouts = 3
++
++var backgroundFillRunning sync.Map
++
++// fillEncryptedChats fetches the latest messages of encrypted Messenger chats
++// that have nothing bridged yet (login brings none for them), one chat at a
++// time, so the chat list shows their last message. It runs beside the normal on-demand backfill instead of
++// through the bridgev2 backfill queue, which would make scrollback requests
++// wait behind it. Chats created before the history PIN was entered never got
++// a backfill task (CanBackfill was false then), so one is created here.
++func (m *MetaClient) fillEncryptedChats(ctx context.Context) {
++	if !m.canBackfillEncrypted() || !m.Main.Bridge.Config.Backfill.Enabled || !m.Main.Bridge.Config.Backfill.Queue.AnyEnabled() {
++		return
++	} else if _, running := backgroundFillRunning.LoadOrStore(m.UserLogin.ID, true); running {
++		return
++	}
++	defer backgroundFillRunning.Delete(m.UserLogin.ID)
++	log := zerolog.Ctx(ctx).With().Str("action", "fill encrypted chats").Logger()
++	ctx = context.WithValue(log.WithContext(ctx), backgroundFillKey{}, true)
++	// Let the connection and its initial sync settle first: opening a
++	// pre-E2EE thread right after connecting tends to get no answer.
++	select {
++	case <-time.After(2 * time.Minute):
++	case <-ctx.Done():
++		return
++	}
++	portals, err := m.Main.Bridge.DB.UserPortal.GetAllForLogin(ctx, m.UserLogin.UserLogin)
++	if err != nil {
++		log.Err(err).Msg("Failed to list portals")
++		return
++	}
++	var created, filled, timeouts int
++	for _, userPortal := range portals {
++		if ctx.Err() != nil || !m.IsLoggedIn() || !m.canBackfillEncrypted() {
++			break
++		}
++		portal, err := m.Main.Bridge.GetExistingPortalByKey(ctx, userPortal.Portal)
++		if err != nil {
++			log.Err(err).Msg("Failed to get portal")
++			return
++		} else if portal == nil || portal.MXID == "" || !portal.Metadata.(*metaid.PortalMetadata).ThreadType.IsWhatsApp() {
++			continue
++		}
++		task, err := m.Main.Bridge.DB.BackfillTask.GetNextForPortal(ctx, portal.PortalKey, true)
++		if err != nil {
++			log.Err(err).Msg("Failed to get backfill task")
++			return
++		} else if task == nil {
++			if err = m.Main.Bridge.DB.BackfillTask.EnsureExists(ctx, portal.PortalKey, m.UserLogin.ID); err != nil {
++				log.Err(err).Msg("Failed to create backfill task")
++				return
++			}
++			created++
++		}
++		task, err = m.Main.Bridge.DB.BackfillTask.GetNextForPortal(ctx, portal.PortalKey, false)
++		if err != nil || task == nil {
++			continue
++		}
++		count, err := m.Main.Bridge.DB.Message.CountMessagesInPortal(ctx, portal.PortalKey)
++		if err != nil || count > 0 {
++			continue
++		}
++		start := time.Now()
++		(&bridgev2.ManualBackfill{Source: m.UserLogin, Portal: portal}).Do(ctx)
++		filled++
++		if time.Since(start) < BackfillTimeout {
++			timeouts = 0
++		} else if timeouts++; timeouts >= backgroundFillMaxTimeouts {
++			log.Warn().Int("chats", filled).Msg("Stopping background fill: history requests keep timing out")
++			return
++		}
++		select {
++		case <-time.After(time.Duration(m.Main.Bridge.Config.Backfill.Queue.BatchDelay) * time.Second / 4):
++		case <-ctx.Done():
++			return
++		}
++	}
++	log.Info().Int("created_tasks", created).Int("chats", filled).Msg("Finished filling encrypted chats")
++}
++
++// maxEmptyEncryptedPages caps how many empty encrypted history pages one
++// backward fetch skips before returning.
++const maxEmptyEncryptedPages = 4
++
+ type messengerHistoryCursor struct {
+ 	Timestamp    int64  `json:"timestamp,omitempty"`
+ 	OpenThreadID int64  `json:"open_thread_id,omitempty"`
+@@ -97,6 +193,9 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
+ 	} else if params.Forward {
+ 		return m.fetchEncryptedHistory(ctx, params)
+ 	}
++	if ctx.Value(backgroundFillKey{}) != nil {
++		params.Count = min(params.Count, backgroundFillCount)
++	}
+ 	var cursor messengerHistoryCursor
+ 	if params.Cursor != "" {
+ 		if err := json.Unmarshal([]byte(params.Cursor), &cursor); err != nil {
+@@ -113,20 +212,35 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
+ 		}
+ 		return m.fetchFacebookHistory(ctx, params, openThreadID, &cursor)
+ 	}
+-	params.Cursor = ""
+-	if cursor.Timestamp != 0 {
+-		params.Cursor = networkid.PaginationCursor(strconv.FormatInt(cursor.Timestamp, 10))
+-	}
+-	response, err := m.fetchEncryptedHistory(ctx, params)
+-	if err != nil || response == nil {
+-		return response, err
+-	}
+-	cursor.Timestamp, err = strconv.ParseInt(string(response.Cursor), 10, 64)
+-	if err != nil {
+-		return nil, err
++	var response *bridgev2.FetchMessagesResponse
++	// An encrypted page can come back with nothing to bridge (no messages in
++	// that range, or none that decrypt). bridgev2 stops backfilling on an empty
++	// page even when HasMore is set, so keep paging here instead.
++	for page := 0; ; page++ {
++		params.Cursor = ""
++		if cursor.Timestamp != 0 {
++			params.Cursor = networkid.PaginationCursor(strconv.FormatInt(cursor.Timestamp, 10))
++		}
++		response, err = m.fetchEncryptedHistory(ctx, params)
++		if err != nil || response == nil {
++			return response, err
++		}
++		cursor.Timestamp, err = strconv.ParseInt(string(response.Cursor), 10, 64)
++		if err != nil {
++			return nil, err
++		}
++		if len(response.Messages) > 0 || !response.HasMore || page >= maxEmptyEncryptedPages {
++			break
++		}
+ 	}
+ 	if !response.HasMore && openThreadID != 0 {
+ 		cursor = messengerHistoryCursor{OpenThreadID: openThreadID}
++		if len(response.Messages) == 0 {
++			// The encrypted history is used up without anything to show:
++			// continue into the pre-E2EE thread now instead of returning an
++			// empty page that would end the backfill.
++			return m.fetchFacebookHistory(ctx, params, openThreadID, &cursor)
++		}
+ 		response.HasMore = true
+ 	}
+ 	encoded, err := json.Marshal(cursor)

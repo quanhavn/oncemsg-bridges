@@ -58,6 +58,14 @@ func (n *network) build() *mxmain.BridgeMain {
 		}
 		registerAccountDataSync(m)
 	}
+	// The provisioning API exists once the bridge has started.
+	prevPostStart := m.PostStart
+	m.PostStart = func() {
+		if prevPostStart != nil {
+			prevPostStart()
+		}
+		registerDeletePortals(m)
+	}
 	return m
 }
 

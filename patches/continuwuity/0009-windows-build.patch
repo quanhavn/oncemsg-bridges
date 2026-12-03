@@ -1,0 +1,196 @@
+Build on Windows.
+
+Five spots stop the Windows (MSVC) build; everything else Unix-only is
+already behind cfg(unix) or a Linux/Unix-only feature that
+scripts/build-homeserver.sh leaves out there.
+
+- storage: `dev_from_path` reads the block device's major/minor through
+  `std::os::unix` and libc, for sysfs lookups that only exist on Linux.
+  Elsewhere it now fails with Unsupported, so callers keep their defaults.
+- serve: `cfg!(unix) && ...` still compiled the call into the `unix` module,
+  which only exists on Unix. It is now a `#[cfg(unix)]` early return.
+- config macro: the generated `Display` for `Config` read every field,
+  including the Unix-only `log_to_journald` and `journald_identifier`. Each
+  field's `#[cfg(...)]` now carries over to the lines that show it.
+- media: the legacy-name links (media_compat_file_link, off by default)
+  call tokio::fs::symlink, which is Unix-only. Windows uses symlink_file.
+- admin macro: `admin_command_dispatch` built a match arm for every command,
+  including the Unix-only `server restart`. Each variant's `#[cfg(...)]` now
+  carries over to its arm.
+
+diff --git a/src/core/utils/sys/storage.rs b/src/core/utils/sys/storage.rs
+index b71c34373..1f7caf744 100644
+--- a/src/core/utils/sys/storage.rs
++++ b/src/core/utils/sys/storage.rs
+@@ -8,7 +8,11 @@
+ 	path::{Path, PathBuf},
+ };
+ 
++#[cfg(unix)]
+ use libc::dev_t;
++#[cfg(not(unix))]
++#[allow(non_camel_case_types)]
++type dev_t = u64;
+ 
+ use crate::{
+ 	Result,
+@@ -116,6 +120,7 @@ pub fn name_from_path(path: &Path) -> Result<String> {
+ }
+ 
+ /// Get the (major, minor) of the block device on which Path is mounted.
++#[cfg(unix)]
+ #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
+ fn dev_from_path(path: &Path) -> Result<(dev_t, dev_t)> {
+ 	#[cfg(target_family = "unix")]
+@@ -128,6 +133,14 @@ fn dev_from_path(path: &Path) -> Result<(dev_t, dev_t)> {
+ 	Ok((major.try_into()?, minor.try_into()?))
+ }
+ 
++/// No sysfs(5) outside Unix: callers fall back to their defaults.
++#[cfg(not(unix))]
++fn dev_from_path(_path: &Path) -> Result<(dev_t, dev_t)> {
++	use std::io::{Error, ErrorKind::Unsupported};
++
++	Err(Error::new(Unsupported, "block device lookup needs sysfs").into())
++}
++
+ fn block_path((major, minor): (dev_t, dev_t)) -> PathBuf {
+ 	format!("/sys/dev/block/{major}:{minor}/").into()
+ }
+diff --git a/src/macros/admin.rs b/src/macros/admin.rs
+index 365d593c4..382908dec 100644
+--- a/src/macros/admin.rs
++++ b/src/macros/admin.rs
+@@ -62,5 +62,9 @@ fn dispatch_arm(v: &Variant) -> Result<TokenStream2> {
+ 		},
+ 	};
+ 
+-	Ok(res)
++	// A variant that only exists on some platforms (#[cfg(...)]) gets its arm
++	// only there.
++	let cfgs = v.attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
++
++	Ok(quote! { #( #cfgs )* #res })
+ }
+diff --git a/src/macros/config.rs b/src/macros/config.rs
+index c2e4818d9..788af1f64 100644
+--- a/src/macros/config.rs
++++ b/src/macros/config.rs
+@@ -149,7 +149,10 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
+ 				}
+ 			}
+ 
+-			// Generate Display implementation for all fields
++			// Generate Display implementation for all fields. A field that only
++			// exists on some platforms (#[cfg(...)]) is shown only there.
++			let cfgs: Vec<_> = field.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
++			let (summary_len, nested_len) = (summary.len(), nested_displays.len());
+ 			let name = ident.to_string();
+ 
+ 			if display_directive("sensitive") {
+@@ -187,6 +190,15 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
+ 					writeln!(out, "| {} | {:?} |", #name, self.#ident)?;
+ 				});
+ 			}
++
++			if !cfgs.is_empty() {
++				for stmt in summary[summary_len..]
++					.iter_mut()
++					.chain(&mut nested_displays[nested_len..])
++				{
++					*stmt = quote! { #( #cfgs )* { #stmt } };
++				}
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/router/serve/mod.rs b/src/router/serve/mod.rs
+index 0e86af8f7..1561f539c 100644
+--- a/src/router/serve/mod.rs
++++ b/src/router/serve/mod.rs
+@@ -29,9 +29,11 @@ pub(super) async fn serve(
+ 
+ 	let addrs = config.get_bind_addrs();
+ 	let (app, _guard) = layers::build(&services)?;
+-	if cfg!(unix) && config.unix_socket_path.is_some() {
+-		unix::serve(server, app, shutdown).await
+-	} else if config.tls.certs.is_some() {
++	#[cfg(unix)]
++	if config.unix_socket_path.is_some() {
++		return unix::serve(server, app, shutdown).await;
++	}
++	if config.tls.certs.is_some() {
+ 		#[cfg(feature = "direct_tls")]
+ 		return tls::serve(server, app, handle, addrs).await;
+ 
+diff --git a/src/service/media/migrations.rs b/src/service/media/migrations.rs
+index 5fd628cd9..a79c1c741 100644
+--- a/src/service/media/migrations.rs
++++ b/src/service/media/migrations.rs
+@@ -13,6 +13,13 @@
+ 	warn,
+ };
+ 
++// Legacy media names link to the sha256 files (media_compat_file_link, off by
++// default). Windows has separate file and directory links.
++#[cfg(windows)]
++use tokio::fs::symlink_file as symlink;
++#[cfg(unix)]
++use tokio::fs::symlink;
++
+ use crate::Services;
+ 
+ /// Migrates a media directory from legacy base64 file names to sha2 file names.
+@@ -43,7 +50,7 @@ pub(crate) async fn migrate_sha256_media(services: &Services) -> Result<()> {
+ 		if old_path.exists() {
+ 			tokio::fs::rename(&old_path, &path).await?;
+ 			if config.media_compat_file_link {
+-				tokio::fs::symlink(&path, &old_path).await?;
++				symlink(&path, &old_path).await?;
+ 			}
+ 		}
+ 	}
+@@ -130,7 +137,7 @@ async fn handle_media_check(
+ 			"Media found but missing legacy link. Fixing..."
+ 		);
+ 
+-		tokio::fs::symlink(&new_path, &old_path).await?;
++		symlink(&new_path, &old_path).await?;
+ 	}
+ 
+ 	if config.media_compat_file_link && !new_exists && old_exists {
+@@ -145,7 +152,7 @@ async fn handle_media_check(
+ 		);
+ 
+ 		tokio::fs::rename(&old_path, &new_path).await?;
+-		tokio::fs::symlink(&new_path, &old_path).await?;
++		symlink(&new_path, &old_path).await?;
+ 	}
+ 
+ 	if !config.media_compat_file_link && old_exists && old_is_symlink().await {
+diff --git a/src/service/media/mod.rs b/src/service/media/mod.rs
+index f7ab0ef78..3d866cfe9 100644
+--- a/src/service/media/mod.rs
++++ b/src/service/media/mod.rs
+@@ -22,6 +22,12 @@
+ 	fs,
+ 	io::{AsyncReadExt, AsyncWriteExt, BufReader},
+ };
++// Legacy media names link to the sha256 files (media_compat_file_link, off by
++// default). Windows has separate file and directory links.
++#[cfg(windows)]
++use tokio::fs::symlink_file as symlink;
++#[cfg(unix)]
++use tokio::fs::symlink;
+ 
+ use self::data::{Data, Metadata};
+ pub use self::thumbnail::Dim;
+@@ -371,7 +377,7 @@ async fn create_media_file(&self, key: &[u8]) -> Result<fs::File> {
+ 		let file = fs::File::create(&path).await?;
+ 		if self.services.server.config.media_compat_file_link {
+ 			let legacy = self.get_media_file_b64(key);
+-			if let Err(e) = fs::symlink(&path, &legacy).await {
++			if let Err(e) = symlink(&path, &legacy).await {
+ 				debug_error!(
+ 					key = ?encode_key(key), ?path, ?legacy,
+ 					"Failed to create legacy media symlink: {e}"

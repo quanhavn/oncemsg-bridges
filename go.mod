@@ -12,7 +12,13 @@ require (
 	go.mau.fi/mautrix-signal v0.2611.0
 	go.mau.fi/mautrix-slack v0.2611.0
 	go.mau.fi/mautrix-telegram v0.2611.0
-	go.mau.fi/mautrix-twitter v0.2609.0
+	// X: an unreleased main commit (2026-11-20, #255). v0.2609.0 is the last
+	// release and signs logins out on any X error without a message
+	// (upstream #162); the sign-out fixes (#146, #162, #182, #189, #211, #213,
+	// #214, #237) are only on main. This is the newest commit that still
+	// builds on mautrix-go v0.33.0; the next one needs its unreleased jsonv2
+	// rewrite. Move to the next release once there is one.
+	go.mau.fi/mautrix-twitter v0.2609.1-0.20261120142329-e388dd1f370c
 	go.mau.fi/mautrix-whatsapp v0.2611.0
 	go.mau.fi/util v0.11.1
 	maunium.net/go/mauflag v1.0.0

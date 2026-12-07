@@ -1,0 +1,22 @@
+# Displayname template for Chatwork users. Available variables:
+#  .Name - The name set by the user.
+#  .ChatworkID - The Chatwork ID set by the user, if any.
+#  .Organization - The user's organization, if any.
+displayname_template: '{{or .Name .ChatworkID "Unknown user"}}'
+
+# Logins from chatwork.com hear about new messages right away. Logins with an
+# API token can't: Chatwork's API has no push, so the bridge polls the room
+# list. Seconds between polls while chats are active (something changed in
+# the last two minutes), and while they're idle. Polls slow down on their own
+# when the API rate limit (300 requests per 5 minutes) runs low.
+poll_interval: 5
+idle_poll_interval: 10
+
+# How many of the most recently active rooms to sync when connecting. Rooms
+# with unread messages are always synced; others get a chat when a new
+# message arrives. 0 syncs every room.
+sync_rooms: 30
+
+# How many requests of each API rate limit window polling and backfill leave
+# for sending messages, edits and read markers (API token logins).
+rate_limit_reserve: 30

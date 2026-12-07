@@ -1,0 +1,288 @@
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 096ad51..0831324 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -167,6 +167,9 @@ type SlackClient struct {
+ 	userGroupInfoCacheLock sync.Mutex
+ 	lastReadCache          map[string]string
+ 	lastReadCacheLock      sync.Mutex
++	// When each channel last changed, thread replies included (see threadcatchup.go).
++	channelActivity   map[string]string
++	threadCatchUpLock sync.Mutex
+ }
+ 
+ var (
+@@ -567,20 +570,16 @@ func (s *SlackClient) getLatestMessageIDs(ctx context.Context) map[string]string
+ 	}
+ 	latestMessageIDs := make(map[string]string, len(clientCounts.Channels)+len(clientCounts.MpIMs)+len(clientCounts.IMs))
+ 	lastReadCache := make(map[string]string, len(clientCounts.Channels)+len(clientCounts.MpIMs)+len(clientCounts.IMs))
+-	for _, ch := range clientCounts.Channels {
+-		latestMessageIDs[ch.ID] = ch.Latest
+-		lastReadCache[ch.ID] = ch.LastRead
+-	}
+-	for _, ch := range clientCounts.MpIMs {
+-		latestMessageIDs[ch.ID] = ch.Latest
+-		lastReadCache[ch.ID] = ch.LastRead
+-	}
+-	for _, ch := range clientCounts.IMs {
++	channelActivity := make(map[string]string, len(lastReadCache))
++	for _, ch := range slices.Concat(clientCounts.Channels, clientCounts.MpIMs, clientCounts.IMs) {
+ 		latestMessageIDs[ch.ID] = ch.Latest
+ 		lastReadCache[ch.ID] = ch.LastRead
++		// latest skips thread replies; updated moves with them.
++		channelActivity[ch.ID] = max(ch.Latest, ch.Updated)
+ 	}
+ 	s.lastReadCacheLock.Lock()
+ 	s.lastReadCache = lastReadCache
++	s.channelActivity = channelActivity
+ 	s.lastReadCacheLock.Unlock()
+ 	return latestMessageIDs
+ }
+@@ -638,6 +637,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
+ 	for _, up := range userPortals {
+ 		existingPortals[up.Portal] = struct{}{}
+ 	}
++	// Before the resyncs below backfill anything, which would hide the change.
++	threadPortals, allThreads := s.threadsToCatchUp(ctx, userPortals)
++	defer func() { go s.catchUpThreads(ctx, threadPortals, allThreads) }()
+ 	if !prefetched {
+ 		token := s.UserLogin.Metadata.(*slackid.UserLoginMetadata).Token
+ 		if !s.Main.Config.DMOnly && s.IsRealUser && (strings.HasPrefix(token, "xoxs-") || s.Main.Config.Backfill.ConversationCount == -1) {
+@@ -735,9 +737,11 @@ func (s *SlackClient) catchUpAfterReconnect(ctx context.Context) {
+ 		return
+ 	}
+ 	log.Debug().Int("portal_count", len(userPortals)).Msg("Checking portals for messages missed during reconnect")
++	threadPortals, allThreads := s.threadsToCatchUp(ctx, userPortals)
+ 	for _, up := range userPortals {
+ 		s.queueCatchUpResync(up.Portal, latestMessageIDs)
+ 	}
++	go s.catchUpThreads(ctx, threadPortals, allThreads)
+ }
+ 
+ func (s *SlackClient) Disconnect() {
+diff --git a/pkg/connector/threadcatchup.go b/pkg/connector/threadcatchup.go
+new file mode 100644
+index 0000000..2216b20
+--- /dev/null
++++ b/pkg/connector/threadcatchup.go
+@@ -0,0 +1,220 @@
++package connector
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"github.com/rs/zerolog"
++	"github.com/slack-go/slack"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-slack/pkg/slackid"
++)
++
++// Thread replies missed while the bridge was offline.
++//
++// Slack's channel history leaves out thread replies, and FetchMessages skips
++// the "Also send to channel" ones it does list, so catching up a channel only
++// brings in the threads that started while the bridge was offline. Replies to
++// older threads were lost, and when the bridge runs inside a desktop app that
++// is closed overnight, that is most replies.
++//
++// So once the catch-up resyncs are queued, this re-reads the recent threads of
++// every channel that changed after its newest bridged message, and bridges
++// each missing reply as if it had just arrived, so that it lands in its
++// thread. The first run for a login checks every channel, to bring back what
++// earlier versions lost.
++
++const (
++	// Main messages per channel whose threads are checked.
++	threadCatchUpRoots = 200
++	// Pages of conversations.replies read per thread.
++	threadCatchUpPages = 10
++)
++
++const countThreadRepliesQuery = `
++	SELECT COUNT(DISTINCT id), COALESCE(MAX(timestamp), 0) FROM message
++	WHERE bridge_id=$1 AND room_id=$2 AND room_receiver=$3 AND thread_root_id=$4
++`
++
++func threadCatchUpDoneKey(login networkid.UserLoginID) database.Key {
++	return database.Key("thread_catch_up_done:" + string(login))
++}
++
++// threadsToCatchUp picks the portals whose threads may be missing replies. It
++// must run before the catch-up resyncs are queued: their backfill moves a
++// portal's newest bridged message past the change this looks for.
++func (s *SlackClient) threadsToCatchUp(ctx context.Context, userPortals []*database.UserPortal) (portals []networkid.PortalKey, all bool) {
++	s.lastReadCacheLock.Lock()
++	activity := s.channelActivity
++	s.lastReadCacheLock.Unlock()
++	all = s.Main.br.DB.KV.Get(ctx, threadCatchUpDoneKey(s.UserLogin.ID)) == ""
++	for _, up := range userPortals {
++		_, channelID := slackid.ParsePortalID(up.Portal.ID)
++		changed := activity[channelID]
++		if channelID == "" || (!all && changed == "") {
++			continue
++		}
++		last, err := s.Main.br.DB.Message.GetLastPartAtOrBeforeTime(ctx, up.Portal, time.Now())
++		if err != nil {
++			zerolog.Ctx(ctx).Err(err).Object("portal_key", up.Portal).Msg("Failed to get last message for thread catch-up")
++			continue
++		} else if last == nil {
++			// Nothing bridged yet: the first backfill brings the threads in.
++			continue
++		}
++		if all || slackid.ParseSlackTimestamp(changed).After(last.Timestamp) {
++			portals = append(portals, up.Portal)
++		}
++	}
++	return
++}
++
++func (s *SlackClient) catchUpThreads(ctx context.Context, portals []networkid.PortalKey, all bool) {
++	if len(portals) == 0 && !all {
++		return
++	}
++	s.threadCatchUpLock.Lock()
++	defer s.threadCatchUpLock.Unlock()
++	log := zerolog.Ctx(ctx).With().Str("action", "thread catch-up").Logger()
++	ctx = log.WithContext(ctx)
++	log.Debug().Int("portal_count", len(portals)).Bool("all_portals", all).Msg("Checking threads for replies missed while offline")
++	queued := 0
++	for _, key := range portals {
++		if ctx.Err() != nil {
++			return
++		}
++		n, err := s.catchUpChannelThreads(ctx, key)
++		queued += n
++		if err != nil {
++			log.Err(err).Object("portal_key", key).Msg("Failed to check threads for missed replies")
++		}
++	}
++	if all && ctx.Err() == nil {
++		s.Main.br.DB.KV.Set(ctx, threadCatchUpDoneKey(s.UserLogin.ID), time.Now().UTC().Format(time.RFC3339))
++	}
++	log.Info().Int("portal_count", len(portals)).Int("queued_replies", queued).Msg("Finished checking threads for missed replies")
++}
++
++func (s *SlackClient) catchUpChannelThreads(ctx context.Context, key networkid.PortalKey) (int, error) {
++	cli := s.Client
++	if cli == nil {
++		return 0, bridgev2.ErrNotLoggedIn
++	}
++	_, channelID := slackid.ParsePortalID(key.ID)
++	history, err := retryRateLimited(ctx, func() (*slack.GetConversationHistoryResponse, error) {
++		return cli.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
++			ChannelID: channelID,
++			Limit:     threadCatchUpRoots,
++		})
++	})
++	if err != nil {
++		var slackErr slack.SlackErrorResponse
++		if errors.As(err, &slackErr) && slackErr.Err == "channel_not_found" {
++			return 0, nil
++		}
++		return 0, err
++	}
++	queued := 0
++	for _, root := range history.Messages {
++		if root.ReplyCount == 0 || (root.ThreadTimestamp != "" && root.ThreadTimestamp != root.Timestamp) {
++			continue
++		}
++		rootID := slackid.MakeMessageID(s.TeamID, channelID, root.Timestamp)
++		dbRoot, err := s.Main.br.DB.Message.GetFirstPartByID(ctx, key.Receiver, rootID)
++		if err != nil {
++			return queued, err
++		} else if dbRoot == nil {
++			// Its replies would land outside any thread.
++			continue
++		}
++		var bridged int
++		var lastBridged int64
++		err = s.Main.br.DB.Message.GetDB().
++			QueryRow(ctx, countThreadRepliesQuery, s.Main.br.DB.BridgeID, key.ID, key.Receiver, rootID).
++			Scan(&bridged, &lastBridged)
++		if err != nil {
++			return queued, err
++		}
++		newer := root.LatestReply != "" && slackid.ParseSlackTimestamp(root.LatestReply).After(time.Unix(0, lastBridged))
++		if bridged >= root.ReplyCount && !newer {
++			continue
++		}
++		n, err := s.catchUpThread(ctx, cli, key, channelID, root.Timestamp)
++		queued += n
++		if err != nil {
++			return queued, err
++		}
++	}
++	return queued, nil
++}
++
++func (s *SlackClient) catchUpThread(ctx context.Context, cli *slack.Client, key networkid.PortalKey, channelID, threadTS string) (int, error) {
++	log := zerolog.Ctx(ctx)
++	queued := 0
++	var cursor string
++	for range threadCatchUpPages {
++		resp, err := retryRateLimited(ctx, func() (*slack.GetConversationHistoryResponse, error) {
++			return cli.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
++				GetConversationHistoryParameters: slack.GetConversationHistoryParameters{
++					ChannelID: channelID,
++					Cursor:    cursor,
++					Limit:     200,
++				},
++				Timestamp: threadTS,
++			})
++		})
++		if err != nil {
++			return queued, err
++		}
++		for i := range resp.Messages {
++			msg := &resp.Messages[i]
++			if msg.Timestamp == threadTS || getMessageEventType(&msg.Msg) != bridgev2.RemoteEventMessage {
++				continue
++			}
++			msgID := slackid.MakeMessageID(s.TeamID, channelID, msg.Timestamp)
++			existing, err := s.Main.br.DB.Message.GetFirstPartByID(ctx, key.Receiver, msgID)
++			if err != nil {
++				return queued, err
++			} else if existing != nil {
++				continue
++			}
++			evt := slack.MessageEvent(*msg)
++			evt.Channel = channelID
++			wrapped, err := s.wrapEvent(ctx, &evt)
++			if err != nil {
++				log.Err(err).Str("message_id", string(msgID)).Msg("Failed to wrap missed thread reply")
++				continue
++			} else if wrapped == nil {
++				continue
++			}
++			log.Debug().Str("message_id", string(msgID)).Msg("Bridging thread reply missed while offline")
++			s.UserLogin.Bridge.QueueRemoteEvent(s.UserLogin, wrapped)
++			queued++
++		}
++		cursor = resp.ResponseMetadata.Cursor
++		if !resp.HasMore || cursor == "" {
++			break
++		}
++	}
++	return queued, nil
++}
++
++func retryRateLimited[T any](ctx context.Context, fn func() (T, error)) (T, error) {
++	for attempt := 1; ; attempt++ {
++		val, err := fn()
++		var rateErr *slack.RateLimitedError
++		if attempt >= 5 || !errors.As(err, &rateErr) {
++			return val, err
++		}
++		zerolog.Ctx(ctx).Debug().Dur("retry_after", rateErr.RetryAfter).Msg("Rate limited, waiting before retrying")
++		select {
++		case <-ctx.Done():
++			return val, ctx.Err()
++		case <-time.After(rateErr.RetryAfter):
++		}
++	}
++}

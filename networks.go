@@ -16,9 +16,13 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/igconnector"
 	slackconnector "go.mau.fi/mautrix-slack/pkg/connector"
 	"go.mau.fi/mautrix-slack/pkg/connector/slackdb"
+	teamsconnector "go.mau.fi/mautrix-teams/pkg/connector"
 	tgconnector "go.mau.fi/mautrix-telegram/pkg/connector"
 	twconnector "go.mau.fi/mautrix-twitter/pkg/connector"
 	waconnector "go.mau.fi/mautrix-whatsapp/pkg/connector"
+
+	"oncemsg/bridges/chatworkconnector"
+	"oncemsg/bridges/threadsconnector"
 )
 
 // network describes one bridge that can be hosted. The fields mirror the
@@ -65,6 +69,7 @@ func (n *network) build() *mxmain.BridgeMain {
 			prevPostStart()
 		}
 		registerDeletePortals(m)
+		registerBotButtons(m)
 	}
 	return m
 }
@@ -138,6 +143,33 @@ func init() {
 			return &mxmain.BridgeMain{Connector: &igconnector.IGConnector{}}
 		},
 	})
+	// Threads DMs run on Instagram's messaging stack; the connector lives in
+	// this module and reuses mautrix-meta's HTTP and socket code.
+	register(&network{
+		ID:          "threads",
+		Name:        "mautrix-threads",
+		Module:      "go.mau.fi/mautrix-meta",
+		URL:         "https://github.com/mautrix/meta",
+		Description: "A Matrix-Threads DM puppeting bridge.",
+		DBOwner:     "oncemsg/mautrix-threads",
+		New: func() *mxmain.BridgeMain {
+			return &mxmain.BridgeMain{Connector: &threadsconnector.ThreadsConnector{}}
+		},
+	})
+	// Chatwork has no upstream bridge either; chatworkconnector speaks the web
+	// client's protocol, or the REST API with a token. The version shown is
+	// mautrix-go's.
+	register(&network{
+		ID:          "chatwork",
+		Name:        "mautrix-chatwork",
+		Module:      "maunium.net/go/mautrix",
+		URL:         "https://developer.chatwork.com",
+		Description: "A Matrix-Chatwork puppeting bridge.",
+		DBOwner:     "oncemsg/mautrix-chatwork",
+		New: func() *mxmain.BridgeMain {
+			return &mxmain.BridgeMain{Connector: &chatworkconnector.ChatworkConnector{}}
+		},
+	})
 	slackdb.PostgresArrayWrapper = pq.Array
 	register(&network{
 		ID:          "slack",
@@ -147,6 +179,19 @@ func init() {
 		Description: "A Matrix-Slack puppeting bridge",
 		New: func() *mxmain.BridgeMain {
 			return &mxmain.BridgeMain{Connector: &slackconnector.SlackConnector{}}
+		},
+	})
+	// Microsoft Teams: the community bridge github.com/YourSandwich/mautrix-teams.
+	// Its module path doesn't resolve through go.mau.fi, so go.mod replaces it
+	// with the GitHub repository (go.mod says which commit).
+	register(&network{
+		ID:          "teams",
+		Name:        "mautrix-teams",
+		Module:      "go.mau.fi/mautrix-teams",
+		URL:         "https://github.com/YourSandwich/mautrix-teams",
+		Description: "A Matrix-Microsoft Teams puppeting bridge",
+		New: func() *mxmain.BridgeMain {
+			return &mxmain.BridgeMain{Connector: &teamsconnector.TeamsConnector{}}
 		},
 	})
 	register(&network{

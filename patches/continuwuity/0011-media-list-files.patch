@@ -1,0 +1,90 @@
+Add `!admin media list-files`: every file in the media store by MXC.
+
+OnceMsg's Storage pane frees the space of files no chat uses anymore (files
+of chats the user left, of messages deleted on the network, old avatars).
+The app knows which files its chats, avatars and bridges still use, but the
+homeserver has no way to list the files it stores. This prints one line per
+MXC: the URL, the bytes the file and its thumbnails take on disk, and when
+it was written (Unix seconds), so files uploaded moments ago are left alone.
+`media delete-list` then deletes the unused ones.
+
+diff --git a/src/admin/media/commands.rs b/src/admin/media/commands.rs
+index ef34b979a..4d7e587de 100644
+--- a/src/admin/media/commands.rs
++++ b/src/admin/media/commands.rs
+@@ -340,6 +340,18 @@ pub(super) async fn delete_all_from_server(
+ 			.await
+ 	}
+ 
++	pub(super) async fn list_files(&self) -> Result {
++		let mut out = String::from("```\n");
++		for (mxc, bytes, written) in self.services.media.list_files().await {
++			let secs = written
++				.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++				.map_or(0, |d| d.as_secs());
++			out.push_str(&format!("{mxc} {bytes} {secs}\n"));
++		}
++		out.push_str("```");
++		self.write_str(&out).await
++	}
++
+ 	pub(super) async fn get_file_info(&self, mxc: OwnedMxcUri) -> Result {
+ 		let mxc: Mxc<'_> = mxc.as_str().try_into()?;
+ 		let metadata = self.services.media.get_metadata(&mxc).await;
+diff --git a/src/admin/media/mod.rs b/src/admin/media/mod.rs
+index f90c1740e..7a99fafc7 100644
+--- a/src/admin/media/mod.rs
++++ b/src/admin/media/mod.rs
+@@ -76,6 +76,11 @@ pub enum MediaCommand {
+ 		yes_i_want_to_delete_local_media: bool,
+ 	},
+ 
++	/// Lists every file in the media store, one per line: its MXC URL, the
++	///   bytes it and its thumbnails take on disk, and when it was written
++	///   (Unix seconds, 0 if unknown).
++	ListFiles,
++
+ 	GetFileInfo {
+ 		/// The MXC URL to lookup info for.
+ 		mxc: OwnedMxcUri,
+diff --git a/src/service/media/mod.rs b/src/service/media/mod.rs
+index 3d866cfe9..8d89522c7 100644
+--- a/src/service/media/mod.rs
++++ b/src/service/media/mod.rs
+@@ -235,6 +235,36 @@ pub async fn get_all_mxcs(&self) -> Result<Vec<OwnedMxcUri>> {
+ 		Ok(mxcs)
+ 	}
+ 
++	/// Every file in the media store by MXC: the bytes it and its thumbnails
++	/// take on disk, and when the oldest of them was written. A client that
++	/// knows which files its messages still use finds the rest with this.
++	pub async fn list_files(&self) -> Vec<(String, u64, Option<SystemTime>)> {
++		let mut files: std::collections::BTreeMap<String, (u64, Option<SystemTime>)> =
++			std::collections::BTreeMap::new();
++		for key in self.db.get_all_media_keys().await {
++			let Some(mxc) = key
++				.split(|&b| b == 0xFF)
++				.next()
++				.and_then(|b| std::str::from_utf8(b).ok())
++			else {
++				continue;
++			};
++			let entry = files.entry(mxc.to_owned()).or_default();
++			if let Ok(meta) = fs::metadata(self.get_media_file(&key)).await {
++				entry.0 = entry.0.saturating_add(meta.len());
++				let written = meta.modified().ok();
++				entry.1 = match (entry.1, written) {
++					| (Some(a), Some(b)) => Some(a.min(b)),
++					| (a, b) => a.or(b),
++				};
++			}
++		}
++		files
++			.into_iter()
++			.map(|(mxc, (bytes, written))| (mxc, bytes, written))
++			.collect()
++	}
++
+ 	/// Deletes all media files in the given time frame.
+ 	/// Returns a usize with the amount of media files deleted.
+ 	pub async fn delete_all_media_within_timeframe(

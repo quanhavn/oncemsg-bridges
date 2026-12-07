@@ -1,0 +1,18 @@
+# Displayname template for Threads users. Available variables:
+#  .DisplayName - The display name set by the user.
+#  .Username - The username set by the user.
+#  .ID - The internal user ID of the user.
+displayname_template: '{{or .DisplayName .Username "Unknown user"}}'
+
+# Static proxy address (HTTP or SOCKS5) for connecting to Threads. Media
+# downloads don't use it.
+proxy:
+
+# How many pages of the inbox to sync when connecting (about 20 chats per page).
+# The first page is always synced.
+inbox_pages: 3
+# Should message requests be synced too?
+sync_message_requests: true
+
+# Should typing notifications be sent to Threads?
+disable_typing: false

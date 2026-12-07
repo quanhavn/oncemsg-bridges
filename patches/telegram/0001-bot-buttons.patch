@@ -1,0 +1,239 @@
+diff --git a/pkg/connector/botbuttons.go b/pkg/connector/botbuttons.go
+new file mode 100644
+index 00000000..3b75c7fd
+--- /dev/null
++++ b/pkg/connector/botbuttons.go
+@@ -0,0 +1,210 @@
++// mautrix-telegram - A Matrix-Telegram puppeting bridge.
++// Copyright (C) 2026 OnceMsg
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package connector
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
++	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
++	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
++)
++
++// BotButtonsKey is the content field that carries a bot message's buttons
++// (its reply markup) to Matrix. OnceMsg draws them under the message (inline
++// keyboards) or above the composer (reply keyboards).
++const BotButtonsKey = "vn.oncemsg.buttons"
++
++// BotKeyboard is a Telegram reply markup as it goes into the event.
++type BotKeyboard struct {
++	// inline: buttons under the message. reply: a keyboard that replaces the
++	// phone's keyboard until another one comes. hide: take that keyboard away.
++	Kind        string        `json:"kind"`
++	Rows        [][]BotButton `json:"rows,omitempty"`
++	SingleUse   bool          `json:"single_use,omitempty"`
++	Persistent  bool          `json:"persistent,omitempty"`
++	Placeholder string        `json:"placeholder,omitempty"`
++}
++
++// BotButton is one button of a keyboard.
++type BotButton struct {
++	Text string `json:"text"`
++	// callback, url, text, copy, login_url, web_app, switch_inline, game,
++	// buy, request_phone, request_location, request_poll, request_peer,
++	// user_profile or other.
++	Type string `json:"type"`
++	// Callback data (base64): what pressing the button sends the bot.
++	Data string `json:"data,omitempty"`
++	URL  string `json:"url,omitempty"`
++	// What a copy button copies; the query a switch_inline button starts.
++	Value string `json:"value,omitempty"`
++	// primary, danger or success.
++	Style string `json:"style,omitempty"`
++	// The callback asks for the account's 2FA password.
++	RequiresPassword bool `json:"requires_password,omitempty"`
++}
++
++func convertBotButton(b tg.KeyboardButtonClass) BotButton {
++	out := BotButton{Text: b.GetText(), Type: "other"}
++	if style, ok := b.GetStyle(); ok {
++		switch {
++		case style.BgPrimary:
++			out.Style = "primary"
++		case style.BgDanger:
++			out.Style = "danger"
++		case style.BgSuccess:
++			out.Style = "success"
++		}
++	}
++	switch b := b.(type) {
++	case *tg.KeyboardButton:
++		out.Type = "text"
++	case *tg.KeyboardButtonCallback:
++		out.Type = "callback"
++		out.Data = base64.StdEncoding.EncodeToString(b.Data)
++		out.RequiresPassword = b.RequiresPassword
++	case *tg.KeyboardButtonURL:
++		out.Type = "url"
++		out.URL = b.URL
++	case *tg.KeyboardButtonURLAuth:
++		out.Type = "login_url"
++		out.URL = b.URL
++	case *tg.KeyboardButtonWebView:
++		out.Type = "web_app"
++		out.URL = b.URL
++	case *tg.KeyboardButtonSimpleWebView:
++		out.Type = "web_app"
++		out.URL = b.URL
++	case *tg.KeyboardButtonCopy:
++		out.Type = "copy"
++		out.Value = b.CopyText
++	case *tg.KeyboardButtonSwitchInline:
++		out.Type = "switch_inline"
++		out.Value = b.Query
++	case *tg.KeyboardButtonGame:
++		out.Type = "game"
++	case *tg.KeyboardButtonBuy:
++		out.Type = "buy"
++	case *tg.KeyboardButtonRequestPhone:
++		out.Type = "request_phone"
++	case *tg.KeyboardButtonRequestGeoLocation:
++		out.Type = "request_location"
++	case *tg.KeyboardButtonRequestPoll:
++		out.Type = "request_poll"
++	case *tg.KeyboardButtonRequestPeer:
++		out.Type = "request_peer"
++	case *tg.KeyboardButtonUserProfile:
++		out.Type = "user_profile"
++	}
++	return out
++}
++
++func convertBotRows(rows []tg.KeyboardButtonRow) [][]BotButton {
++	out := make([][]BotButton, 0, len(rows))
++	for _, row := range rows {
++		buttons := make([]BotButton, 0, len(row.Buttons))
++		for _, b := range row.Buttons {
++			buttons = append(buttons, convertBotButton(b))
++		}
++		if len(buttons) > 0 {
++			out = append(out, buttons)
++		}
++	}
++	return out
++}
++
++// convertReplyMarkup turns a message's reply markup into what goes into the
++// event, or nil when there is nothing to show (no markup, or a force reply).
++func convertReplyMarkup(msg *tg.Message) *BotKeyboard {
++	// The field rather than GetReplyMarkup: that one also wants the flag bit,
++	// which only a message decoded from the wire has.
++	switch markup := msg.ReplyMarkup.(type) {
++	case *tg.ReplyInlineMarkup:
++		rows := convertBotRows(markup.Rows)
++		if len(rows) == 0 {
++			return nil
++		}
++		return &BotKeyboard{Kind: "inline", Rows: rows}
++	case *tg.ReplyKeyboardMarkup:
++		rows := convertBotRows(markup.Rows)
++		if len(rows) == 0 {
++			return nil
++		}
++		return &BotKeyboard{
++			Kind:        "reply",
++			Rows:        rows,
++			SingleUse:   markup.SingleUse,
++			Persistent:  markup.Persistent,
++			Placeholder: markup.Placeholder,
++		}
++	case *tg.ReplyKeyboardHide:
++		return &BotKeyboard{Kind: "hide"}
++	default:
++		return nil
++	}
++}
++
++// hashBytes is what the keyboard adds to the message's content hash, so an
++// edit that only changes the buttons (bots do that a lot) is bridged.
++func (k *BotKeyboard) hashBytes() []byte {
++	if k == nil {
++		return nil
++	}
++	data, _ := json.Marshal(k)
++	return data
++}
++
++// PressBotButton presses a callback button of a message, as tapping it in a
++// Telegram app does, and returns the bot's answer: text to show (a toast, or
++// a dialog when alert is set) and a link to open (games, t.me links).
++// Whatever else the bot does (edit the message, send a new one) comes in as
++// usual updates. Buttons that ask for the 2FA password are left to the
++// Telegram apps. Plain return types, so OnceMsg's bridge host can find this
++// method through an interface of its own.
++func (tc *TelegramClient) PressBotButton(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID, data []byte, game bool) (message string, alert bool, url string, err error) {
++	if tc.client == nil {
++		return "", false, "", fmt.Errorf("telegram client is nil, we are likely logged out")
++	}
++	peer, _, err := tc.inputPeerForPortalID(ctx, portal.ID)
++	if err != nil {
++		return "", false, "", err
++	}
++	_, msgID, err := ids.ParseMessageID(messageID)
++	if err != nil {
++		return "", false, "", err
++	}
++	answer, err := tc.client.API().MessagesGetBotCallbackAnswer(ctx, &tg.MessagesGetBotCallbackAnswerRequest{
++		Game:  game,
++		Peer:  peer,
++		MsgID: msgID,
++		Data:  data,
++	})
++	if tgerr.Is(err, tg.ErrBotResponseTimeout) {
++		// The bot took the press but did not answer in time: Telegram's own
++		// apps show nothing then either.
++		return "", false, "", nil
++	} else if err != nil {
++		return "", false, "", err
++	}
++	return answer.Message, answer.Alert, answer.URL, nil
++}
+diff --git a/pkg/connector/tomatrix.go b/pkg/connector/tomatrix.go
+index 2c28470b..3a7399c9 100644
+--- a/pkg/connector/tomatrix.go
++++ b/pkg/connector/tomatrix.go
+@@ -250,6 +250,8 @@ func (tc *TelegramClient) convertToMatrix(
+ 		cm.Parts[0].Content.BeeperPerMessageProfile = perMessageProfile
+ 		cm.Parts[0].Content.AddPerMessageProfileFallback()
+ 	}
++	keyboard := convertReplyMarkup(msg)
++	hasher.Write(keyboard.hashBytes())
+ 	cm.Parts[0].DBMetadata = &MessageMetadata{
+ 		ContentHash: hasher.Sum(nil),
+ 		ContentURI:  contentURI,
+@@ -303,6 +305,9 @@ func (tc *TelegramClient) convertToMatrix(
+ 	if externalURL := getMessageLink(msg); externalURL != "" {
+ 		cm.Parts[0].Extra["external_url"] = externalURL
+ 	}
++	if keyboard != nil {
++		cm.Parts[0].Extra[BotButtonsKey] = keyboard
++	}
+ 	if len(cm.Parts) > 1 {
+ 		log.Warn().Int("part_count", len(cm.Parts)).Msg("Message has multiple parts")
+ 		for i, part := range cm.Parts[1:] {

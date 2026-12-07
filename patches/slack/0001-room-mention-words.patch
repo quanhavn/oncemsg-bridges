@@ -1,0 +1,196 @@
+diff --git a/pkg/msgconv/blocks.go b/pkg/msgconv/blocks.go
+index 1df060a..a5f0670 100644
+--- a/pkg/msgconv/blocks.go
++++ b/pkg/msgconv/blocks.go
+@@ -311,7 +311,12 @@ func (mc *MessageConverter) renderRichTextSectionElements(
+ 			closingTags(&htmlText, e.Style)
+ 		case *slack.RichTextSectionBroadcastElement:
+ 			mentions.Room = true
+-			htmlText.WriteString("@room")
++			// Slack's own word: @here is not @channel.
++			if e.Range != "" {
++				htmlText.WriteString("@" + html.EscapeString(string(e.Range)))
++			} else {
++				htmlText.WriteString("@room")
++			}
+ 		case *slack.RichTextSectionEmojiElement:
+ 			openingTags(&htmlText, e.Style)
+ 			if e.Unicode != "" {
+diff --git a/pkg/msgconv/blocks_test.go b/pkg/msgconv/blocks_test.go
+index 19fc8c7..11d94ee 100644
+--- a/pkg/msgconv/blocks_test.go
++++ b/pkg/msgconv/blocks_test.go
+@@ -160,3 +160,24 @@ func TestSlackBlocksToMatrixMessageMentionPermalink(t *testing.T) {
+ 		t.Fatalf("unexpected formatted body: %q", part.Content.FormattedBody)
+ 	}
+ }
++
++func TestSlackBlocksToMatrixBroadcast(t *testing.T) {
++	mc := testMessageConverter()
++	part, err := mc.slackBlocksToMatrix(context.Background(), nil, nil, slack.Blocks{
++		BlockSet: []slack.Block{
++			slack.NewRichTextBlock("", slack.NewRichTextSection(
++				slack.NewRichTextSectionBroadcastElement(slack.RichTextBroadcastRangeHere),
++				slack.NewRichTextSectionTextElement(" standup", nil),
++			)),
++		},
++	}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if part.Content.Body != "@here standup" {
++		t.Fatalf("unexpected body: %q", part.Content.Body)
++	}
++	if part.Content.Mentions == nil || !part.Content.Mentions.Room {
++		t.Fatalf("expected a room mention, got %+v", part.Content.Mentions)
++	}
++}
+diff --git a/pkg/msgconv/matrixfmt/blocks.go b/pkg/msgconv/matrixfmt/blocks.go
+index ce575f2..9a8f20d 100644
+--- a/pkg/msgconv/matrixfmt/blocks.go
++++ b/pkg/msgconv/matrixfmt/blocks.go
+@@ -370,7 +370,17 @@ const SlackApprovedTLDs = "com|net|org|edu|gov|info|biz|int|dev|" +
+ 	"vn|vu|wf|ws|ye|yt|za|zm|zw"
+ const URLWithProtocolPattern = `https?://[^\s/_*]+(?:/\S*)?`
+ const URLWithoutProtocolPattern = `[^\s/_*:]+\.(?:` + SlackApprovedTLDs + `)(?:/\S*)?`
+-const RoomPattern = `@room`
++const RoomPattern = `@(?:room|channel|here|everyone)\b`
++
++// broadcastRanges maps the words for a room mention to Slack's: Matrix's
++// @room is @channel, and Slack's own @channel, @here and @everyone keep their
++// meaning.
++var broadcastRanges = map[string]slack.RichTextBroadcastRange{
++	"@room":     slack.RichTextBroadcastRangeChannel,
++	"@channel":  slack.RichTextBroadcastRangeChannel,
++	"@here":     slack.RichTextBroadcastRangeHere,
++	"@everyone": slack.RichTextBroadcastRangeEveryone,
++}
+ 
+ var URLOrRoomRegex = regexp.MustCompile(fmt.Sprintf("%s|%s|%s", URLWithProtocolPattern, URLWithoutProtocolPattern, RoomPattern))
+ var URLRegex = regexp.MustCompile(fmt.Sprintf("%s|%s", URLWithProtocolPattern, URLWithoutProtocolPattern))
+@@ -402,8 +412,8 @@ func (parser *HTMLParser) textToElements(text string, ctx Context) []slack.RichT
+ 		if len(prefix) > 0 {
+ 			elems = append(elems, parser.textToElement(prefix, ctx))
+ 		}
+-		if part == "@room" {
+-			elems = append(elems, slack.NewRichTextSectionBroadcastElement(slack.RichTextBroadcastRangeChannel))
++		if rng, ok := broadcastRanges[part]; ok {
++			elems = append(elems, slack.NewRichTextSectionBroadcastElement(rng))
+ 		} else if parsedMatrix, _ := id.ParseMatrixURIOrMatrixToURL(part); parsedMatrix != nil && parsedMatrix.Sigil1 == '!' && parsedMatrix.Sigil2 == '$' {
+ 			elems = append(elems, parser.textToElement(part, ctx.WithLink(part)))
+ 		} else if strings.HasPrefix(part, "http://") || strings.HasPrefix(part, "https://") {
+diff --git a/pkg/msgconv/matrixfmt/blocks_test.go b/pkg/msgconv/matrixfmt/blocks_test.go
+new file mode 100644
+index 0000000..a5bfaaa
+--- /dev/null
++++ b/pkg/msgconv/matrixfmt/blocks_test.go
+@@ -0,0 +1,63 @@
++package matrixfmt
++
++import (
++	"context"
++	"testing"
++
++	"github.com/slack-go/slack"
++	"maunium.net/go/mautrix/event"
++)
++
++func broadcastRangesIn(block *slack.RichTextBlock) []slack.RichTextBroadcastRange {
++	var out []slack.RichTextBroadcastRange
++	for _, elem := range block.Elements {
++		section, ok := elem.(*slack.RichTextSection)
++		if !ok {
++			continue
++		}
++		for _, e := range section.Elements {
++			if b, ok := e.(*slack.RichTextSectionBroadcastElement); ok {
++				out = append(out, b.Range)
++			}
++		}
++	}
++	return out
++}
++
++func TestRoomMentionWords(t *testing.T) {
++	parser := &HTMLParser{}
++	room := &event.Mentions{Room: true}
++	for text, want := range map[string]slack.RichTextBroadcastRange{
++		"@room look":     slack.RichTextBroadcastRangeChannel,
++		"hi @channel":    slack.RichTextBroadcastRangeChannel,
++		"@here, standup": slack.RichTextBroadcastRangeHere,
++		"@everyone.":     slack.RichTextBroadcastRangeEveryone,
++	} {
++		for name, block := range map[string]*slack.RichTextBlock{
++			"text": parser.ParseText(context.Background(), text, room, nil),
++			"html": parser.Parse(context.Background(), text, room, nil),
++		} {
++			got := broadcastRangesIn(block)
++			if len(got) != 1 || got[0] != want {
++				t.Errorf("%s %q: got %v, want [%s]", name, text, got, want)
++			}
++		}
++	}
++}
++
++func TestRoomMentionWordsNeedRoomMention(t *testing.T) {
++	parser := &HTMLParser{}
++	for _, mentions := range []*event.Mentions{nil, {}} {
++		if got := broadcastRangesIn(parser.ParseText(context.Background(), "@here @channel", mentions, nil)); len(got) != 0 {
++			t.Errorf("mentions %v: got %v, want none", mentions, got)
++		}
++	}
++}
++
++func TestRoomMentionWordsWholeWordOnly(t *testing.T) {
++	parser := &HTMLParser{}
++	room := &event.Mentions{Room: true}
++	if got := broadcastRangesIn(parser.ParseText(context.Background(), "@hereafter @channels @roomy", room, nil)); len(got) != 0 {
++		t.Errorf("got %v, want none", got)
++	}
++}
+diff --git a/pkg/msgconv/mrkdwn/tag.go b/pkg/msgconv/mrkdwn/tag.go
+index 14d89f2..281b655 100644
+--- a/pkg/msgconv/mrkdwn/tag.go
++++ b/pkg/msgconv/mrkdwn/tag.go
+@@ -281,7 +281,9 @@ func (r *slackTagHTMLRenderer) renderSlackTag(w goldmarkUtil.BufWriter, source [
+ 			DateToHTML(w, time.Unix(timestamp, 0), parts[2], link)
+ 			return
+ 		case "channel", "everyone", "here":
+-			// do @room mentions?
++			// The parser already set m.mentions.room; show Slack's own word
++			// instead of dropping it.
++			_, _ = w.WriteString("@" + parts[0])
+ 			return
+ 		case "subteam":
+ 			if len(parts) > 1 {
+diff --git a/pkg/msgconv/mrkdwn/tag_test.go b/pkg/msgconv/mrkdwn/tag_test.go
+new file mode 100644
+index 0000000..01e510d
+--- /dev/null
++++ b/pkg/msgconv/mrkdwn/tag_test.go
+@@ -0,0 +1,25 @@
++package mrkdwn
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"maunium.net/go/mautrix/event"
++)
++
++func TestBroadcastKeepsItsWord(t *testing.T) {
++	for _, word := range []string{"here", "channel", "everyone"} {
++		mentions := &event.Mentions{}
++		out, err := New(&Params{}).Parse(context.Background(), "<!"+word+"> standup", mentions)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !strings.Contains(out, "@"+word+" standup") {
++			t.Errorf("<!%s>: got %q", word, out)
++		}
++		if !mentions.Room {
++			t.Errorf("<!%s>: not a room mention", word)
++		}
++	}
++}

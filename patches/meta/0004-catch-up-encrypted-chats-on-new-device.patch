@@ -1,0 +1,313 @@
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 7b84aa3..c9d81f9 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -590,6 +590,7 @@ func (m *MetaClient) connectE2EE() error {
+ 		if err != nil {
+ 			return fmt.Errorf("failed to save device ID to user login: %w", err)
+ 		}
++		m.recordNewE2EEDevice(ctx, *m.WADevice.ID)
+ 	}
+ 	m.E2EEClient, err = m.Client.PrepareE2EEClient()
+ 	if err != nil {
+diff --git a/pkg/connector/e2eecatchup.go b/pkg/connector/e2eecatchup.go
+new file mode 100644
+index 0000000..c1c4a31
+--- /dev/null
++++ b/pkg/connector/e2eecatchup.go
+@@ -0,0 +1,281 @@
++package connector
++
++import (
++	"cmp"
++	"context"
++	"encoding/json"
++	"fmt"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/whatsmeow/types"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/bridgev2/simplevent"
++
++	"go.mau.fi/mautrix-meta/pkg/metaid"
++)
++
++// Encrypted messages missed while the bridge had no working E2EE device.
++//
++// Messenger delivers an encrypted message only to the devices that exist when
++// it is sent, and a device that was offline gets what was queued for it when
++// it reconnects. But when Meta drops the bridge's device, and for as long as
++// registering a new one fails, messages reach no device of the bridge, and
++// nothing marks the chats as behind: the thread sync has nothing to send for
++// them, and a forward backfill only adds messages newer than the newest one
++// bridged, which by then can be one the new device received.
++//
++// So when a new device is registered, the bridge notes the newest encrypted
++// message it had bridged: the old device was still receiving then. Once the
++// new device is connected, it reads each encrypted chat's secure history back
++// to that point and bridges the messages it does not have, in their place.
++
++const (
++	// Read history back to this long before the newest message the old device
++	// received, in case it stopped receiving in some chats a little earlier.
++	e2eeCatchUpMargin = 10 * time.Minute
++	// Wait after connecting, so the device's own offline queue comes in first.
++	e2eeCatchUpDelay = 30 * time.Second
++	// Pause between chats, to go easy on the archive.
++	e2eeCatchUpPause = time.Second
++	// History page size, and pages read per chat at most.
++	e2eeCatchUpPageSize = 50
++	e2eeCatchUpMaxPages = 20
++)
++
++const newestEncryptedMessageQuery = `
++	SELECT COALESCE(MAX(m.timestamp), 0) FROM message m
++	JOIN user_portal up ON up.bridge_id=m.bridge_id AND up.portal_id=m.room_id AND up.portal_receiver=m.room_receiver
++	WHERE m.bridge_id=$1 AND up.login_id=$2 AND m.id LIKE 'wa:%'
++`
++
++type e2eeCatchUp struct {
++	Device string `json:"device"`
++	// Unix milliseconds of the newest encrypted message bridged before the
++	// device was registered.
++	Since int64 `json:"since"`
++}
++
++var e2eeCatchUpRunning sync.Map
++
++func e2eeCatchUpKey(login networkid.UserLoginID) database.Key {
++	return database.Key("e2ee_catch_up:" + string(login))
++}
++
++// recordNewE2EEDevice is called after a new device is registered. A first
++// login has nothing bridged yet, and its backfill brings the history in.
++func (m *MetaClient) recordNewE2EEDevice(ctx context.Context, device types.JID) {
++	var since int64
++	err := m.Main.Bridge.DB.Message.GetDB().
++		QueryRow(ctx, newestEncryptedMessageQuery, m.Main.Bridge.DB.BridgeID, m.UserLogin.ID).
++		Scan(&since)
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to find newest encrypted message for catch-up")
++		return
++	} else if since == 0 {
++		return
++	}
++	record := e2eeCatchUp{Device: device.String(), Since: time.Unix(0, since).UnixMilli()}
++	// A device replaced again before its catch-up finished: the gap started
++	// before it, with the device it replaced.
++	var previous e2eeCatchUp
++	if raw := m.Main.Bridge.DB.KV.Get(ctx, e2eeCatchUpKey(m.UserLogin.ID)); raw != "" &&
++		json.Unmarshal([]byte(raw), &previous) == nil && previous.Since > 0 {
++		record.Since = min(record.Since, previous.Since)
++	}
++	value, _ := json.Marshal(record)
++	m.Main.Bridge.DB.KV.Set(ctx, e2eeCatchUpKey(m.UserLogin.ID), string(value))
++	zerolog.Ctx(ctx).Info().Time("since", time.UnixMilli(record.Since)).Msg("New E2EE device, encrypted chats will be caught up")
++}
++
++func (m *MetaClient) catchUpEncryptedChats(ctx context.Context, device types.JID) {
++	key := e2eeCatchUpKey(m.UserLogin.ID)
++	raw := m.Main.Bridge.DB.KV.Get(ctx, key)
++	var pending e2eeCatchUp
++	if raw == "" || device.IsEmpty() || !m.canBackfillEncrypted() || !m.Main.Bridge.Config.Backfill.Enabled {
++		return
++	} else if err := json.Unmarshal([]byte(raw), &pending); err != nil || pending.Device != device.String() {
++		// Noted for a device that is gone: its replacement was noted anew.
++		return
++	} else if _, running := e2eeCatchUpRunning.LoadOrStore(m.UserLogin.ID, true); running {
++		return
++	}
++	defer e2eeCatchUpRunning.Delete(m.UserLogin.ID)
++	since := time.UnixMilli(pending.Since).Add(-e2eeCatchUpMargin)
++	log := zerolog.Ctx(ctx).With().Str("action", "e2ee catch-up").Time("since", since).Logger()
++	ctx = log.WithContext(ctx)
++	select {
++	case <-time.After(e2eeCatchUpDelay):
++	case <-ctx.Done():
++		return
++	}
++	portals, err := m.encryptedChatsToCatchUp(ctx)
++	if err != nil {
++		log.Err(err).Msg("Failed to list encrypted chats to catch up")
++		return
++	}
++	log.Info().Int("chats", len(portals)).Msg("Catching up encrypted chats from secure history")
++	var queued, failed int
++	for i, portal := range portals {
++		if ctx.Err() != nil || !m.IsLoggedIn() || !m.canBackfillEncrypted() {
++			log.Info().Int("chats_done", i).Msg("Stopped catching up encrypted chats")
++			return
++		} else if cur := m.WADevice; cur == nil || cur.ID == nil || *cur.ID != device {
++			log.Info().Int("chats_done", i).Msg("E2EE device changed, stopping catch-up")
++			return
++		}
++		n, err := m.catchUpEncryptedChat(ctx, portal, since)
++		queued += n
++		if err != nil {
++			failed++
++			log.Warn().Err(err).Object("portal_key", portal.PortalKey).Msg("Failed to catch up encrypted chat")
++		}
++		select {
++		case <-time.After(e2eeCatchUpPause):
++		case <-ctx.Done():
++			return
++		}
++	}
++	if m.Main.Bridge.DB.KV.Get(ctx, key) == raw {
++		m.Main.Bridge.DB.KV.Delete(ctx, key)
++	}
++	log.Info().Int("chats", len(portals)).Int("failed_chats", failed).Int("queued_messages", queued).
++		Msg("Finished catching up encrypted chats")
++}
++
++// catchUpEncryptedChat reads a chat's history back to since and bridges the
++// messages it does not have yet. They are converted only once known to be
++// missing, so media already bridged is not fetched again.
++func (m *MetaClient) catchUpEncryptedChat(ctx context.Context, portal *bridgev2.Portal, since time.Time) (int, error) {
++	chat := portal.Metadata.(*metaid.PortalMetadata).JID(portal.ID)
++	selfID := metaid.ParseUserLoginID(m.UserLogin.ID)
++	timestamp := time.Now().Add(time.Minute).UnixMilli()
++	var missing []*bridgev2.BackfillMessage
++	for range e2eeCatchUpMaxPages {
++		device := m.historyDevice()
++		if device == nil || device.ID == "" {
++			return 0, fmt.Errorf("no history device")
++		}
++		page, err := m.Client.GetSecureHistoryClient().FetchMessages(ctx, device, chat.User, true, timestamp, e2eeCatchUpPageSize)
++		if err != nil {
++			return 0, err
++		}
++		if device, err = m.saveHistoryEpochs(ctx, device, page.Epochs); err != nil {
++			return 0, err
++		}
++		for _, message := range page.Decrypt(ctx, device, chat.User, selfID, chat.Server == types.GroupServer) {
++			if message.Message == nil || time.UnixMilli(message.Message.TimestampMS).Before(since) {
++				continue
++			}
++			parent, err := m.decodeArchiveMessage(portal, message.Message.Message, message.Message.TimestampMS)
++			if err != nil || parent == nil {
++				continue
++			}
++			existing, err := m.Main.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, parent.GetID())
++			if err != nil {
++				return 0, err
++			} else if existing != nil {
++				continue
++			}
++			converted, err := m.convertArchiveMessage(ctx, portal, message)
++			if err != nil {
++				zerolog.Ctx(ctx).Warn().Err(err).Str("message_id", message.ID).Msg("Failed to convert missed encrypted message")
++			} else if converted != nil {
++				missing = append(missing, converted)
++			}
++		}
++		next := page.Range.Before
++		if !*page.Range.HasMoreBefore || next >= timestamp || next < since.UnixMilli() {
++			break
++		}
++		timestamp = next
++	}
++	slices.SortFunc(missing, func(a, b *bridgev2.BackfillMessage) int {
++		return cmp.Or(a.Timestamp.Compare(b.Timestamp), cmp.Compare(a.ID, b.ID))
++	})
++	for _, msg := range missing {
++		m.queueMissedMessage(portal.PortalKey, msg)
++	}
++	if len(missing) > 0 {
++		zerolog.Ctx(ctx).Info().Object("portal_key", portal.PortalKey).Int("messages", len(missing)).
++			Msg("Bridging encrypted messages missed without a device")
++	}
++	return len(missing), nil
++}
++
++// queueMissedMessage bridges an already converted history message as if it
++// had just arrived; it keeps its own timestamp.
++func (m *MetaClient) queueMissedMessage(portalKey networkid.PortalKey, msg *bridgev2.BackfillMessage) {
++	m.UserLogin.QueueRemoteEvent(&simplevent.Message[*bridgev2.BackfillMessage]{
++		EventMeta: simplevent.EventMeta{
++			Type:        bridgev2.RemoteEventMessage,
++			PortalKey:   portalKey,
++			Sender:      msg.Sender,
++			Timestamp:   msg.Timestamp,
++			StreamOrder: msg.StreamOrder,
++			LogContext: func(c zerolog.Context) zerolog.Context {
++				return c.Str("action", "e2ee catch-up").Str("message_id", string(msg.ID))
++			},
++		},
++		ID:   msg.ID,
++		Data: msg,
++		ConvertMessageFunc: func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, *bridgev2.BackfillMessage) (*bridgev2.ConvertedMessage, error) {
++			return msg.ConvertedMessage, nil
++		},
++	})
++	for _, reaction := range msg.Reactions {
++		m.UserLogin.QueueRemoteEvent(&simplevent.Reaction{
++			EventMeta: simplevent.EventMeta{
++				Type:      bridgev2.RemoteEventReaction,
++				PortalKey: portalKey,
++				Sender:    reaction.Sender,
++				Timestamp: cmp.Or(reaction.Timestamp, msg.Timestamp.Add(time.Millisecond)),
++			},
++			TargetMessage:  msg.ID,
++			EmojiID:        reaction.EmojiID,
++			Emoji:          reaction.Emoji,
++			ExtraContent:   reaction.ExtraContent,
++			ReactionDBMeta: reaction.DBMetadata,
++		})
++	}
++}
++
++// encryptedChatsToCatchUp lists the encrypted chats that have bridged
++// messages, the most recently active first. Chats with nothing bridged are
++// left to fillEncryptedChats.
++func (m *MetaClient) encryptedChatsToCatchUp(ctx context.Context) ([]*bridgev2.Portal, error) {
++	userPortals, err := m.Main.Bridge.DB.UserPortal.GetAllForLogin(ctx, m.UserLogin.UserLogin)
++	if err != nil {
++		return nil, err
++	}
++	type chat struct {
++		portal *bridgev2.Portal
++		last   int64
++	}
++	chats := make([]chat, 0, len(userPortals))
++	for _, up := range userPortals {
++		portal, err := m.Main.Bridge.GetExistingPortalByKey(ctx, up.Portal)
++		if err != nil {
++			return nil, err
++		} else if portal == nil || portal.MXID == "" || !portal.Metadata.(*metaid.PortalMetadata).ThreadType.IsWhatsApp() {
++			continue
++		}
++		last, err := m.Main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, portal.PortalKey, time.Now().Add(time.Minute))
++		if err != nil {
++			return nil, err
++		} else if last == nil {
++			continue
++		}
++		chats = append(chats, chat{portal, last.Timestamp.UnixNano()})
++	}
++	slices.SortFunc(chats, func(a, b chat) int { return cmp.Compare(b.last, a.last) })
++	portals := make([]*bridgev2.Portal, len(chats))
++	for i, c := range chats {
++		portals[i] = c.portal
++	}
++	return portals, nil
++}
+diff --git a/pkg/connector/handlewhatsapp.go b/pkg/connector/handlewhatsapp.go
+index 116a8ca..6fe7a68 100644
+--- a/pkg/connector/handlewhatsapp.go
++++ b/pkg/connector/handlewhatsapp.go
+@@ -103,6 +103,9 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
+ 		m.e2eeLogoutRetried.Store(false)
+ 		m.waState = status.BridgeState{StateEvent: status.StateConnected}
+ 		m.sendBridgeState(m.waState)
++		if dev := m.WADevice; dev != nil && dev.ID != nil {
++			go m.catchUpEncryptedChats(log.WithContext(m.Main.Bridge.BackgroundCtx), *dev.ID)
++		}
+ 		if m.waLastPresence == waTypes.PresenceAvailable {
+ 			go func() {
+ 				err := m.updateWAPresence(m.Main.Bridge.BackgroundCtx, waTypes.PresenceAvailable)

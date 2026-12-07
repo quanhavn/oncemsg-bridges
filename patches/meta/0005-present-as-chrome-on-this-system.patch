@@ -1,0 +1,56 @@
+diff --git a/pkg/messagix/useragent/os_darwin.go b/pkg/messagix/useragent/os_darwin.go
+new file mode 100644
+index 0000000..2bac173
+--- /dev/null
++++ b/pkg/messagix/useragent/os_darwin.go
+@@ -0,0 +1,5 @@
++package useragent
++
++const uaPlatform = "Macintosh; Intel Mac OS X 10_15_7"
++const OSName = "macOS"
++const OSVersion = "26.1.0"
+diff --git a/pkg/messagix/useragent/os_other.go b/pkg/messagix/useragent/os_other.go
+new file mode 100644
+index 0000000..f8601c2
+--- /dev/null
++++ b/pkg/messagix/useragent/os_other.go
+@@ -0,0 +1,7 @@
++//go:build !darwin && !windows
++
++package useragent
++
++const uaPlatform = "X11; Linux x86_64"
++const OSName = "Linux"
++const OSVersion = ""
+diff --git a/pkg/messagix/useragent/os_windows.go b/pkg/messagix/useragent/os_windows.go
+new file mode 100644
+index 0000000..99ae66b
+--- /dev/null
++++ b/pkg/messagix/useragent/os_windows.go
+@@ -0,0 +1,5 @@
++package useragent
++
++const uaPlatform = "Windows NT 10.0; Win64; x64"
++const OSName = "Windows"
++const OSVersion = "19.0.0"
+diff --git a/pkg/messagix/useragent/useragent.go b/pkg/messagix/useragent/useragent.go
+index a220363..4073459 100644
+--- a/pkg/messagix/useragent/useragent.go
++++ b/pkg/messagix/useragent/useragent.go
+@@ -4,11 +4,13 @@ const DPR = "1"
+ const BrowserName = "Chrome"
+ const ChromeVersion = "141"
+ const ChromeVersionFull = ChromeVersion + ".0.7390.122"
+-const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ChromeVersion + ".0.0.0 Safari/537.36"
++// UserAgent is Chrome on the system the bridge runs on (see os_*.go). The
++// app's sign-in window takes it too, so the session stays with one browser
++// on one system from sign-in on: Messenger sessions signed in to as Safari
++// on a Mac and then used as Chrome on Linux were logged out within a day.
++const UserAgent = "Mozilla/5.0 (" + uaPlatform + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ChromeVersion + ".0.0.0 Safari/537.36"
+ const SecCHUserAgent = `"Chromium";v="` + ChromeVersion + `", "Google Chrome";v="` + ChromeVersion + `", "Not-A.Brand";v="99"`
+ const SecCHFullVersionList = `"Chromium";v="` + ChromeVersionFull + `", "Google Chrome";v="` + ChromeVersionFull + `", "Not-A.Brand";v="99.0.0.0"`
+-const OSName = "Linux"
+-const OSVersion = ""
+ const SecCHPlatform = `"` + OSName + `"`
+ const SecCHPlatformVersion = `"` + OSVersion + `"`
+ const SecCHMobile = "?0"

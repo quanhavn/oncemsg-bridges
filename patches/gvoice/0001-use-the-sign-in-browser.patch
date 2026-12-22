@@ -1,0 +1,211 @@
+diff --git a/pkg/connector/chatinfo.go b/pkg/connector/chatinfo.go
+index a36334f..f5ba468 100644
+--- a/pkg/connector/chatinfo.go
++++ b/pkg/connector/chatinfo.go
+@@ -135,7 +135,7 @@ func (gc *GVClient) wrapAvatar(url string) *bridgev2.Avatar {
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			req.Header.Set("User-Agent", libgv.UserAgent)
++			req.Header.Set("User-Agent", gc.Client.GetUserAgent())
+ 			req.Header.Set("Referer", libgv.Origin+"/")
+ 			req.Header.Set("Accept", "image/webp,image/png,image/*;q=0.8,*/*;q=0.5")
+ 			resp, err := gc.Client.HTTP.Do(req)
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 68e9a0d..758065e 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -86,6 +86,7 @@ type GVClient struct {
+ func (gv *GVConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
+ 	cookies := login.Metadata.(*UserLoginMetadata).Cookies
+ 	lgvClient := libgv.NewClient(cookies)
++	lgvClient.UserAgent = gv.Config.UserAgent
+ 	gvClient := &GVClient{
+ 		Main:      gv,
+ 		Client:    lgvClient,
+diff --git a/pkg/connector/config.go b/pkg/connector/config.go
+index 703ef82..886aebb 100644
+--- a/pkg/connector/config.go
++++ b/pkg/connector/config.go
+@@ -33,6 +33,7 @@ var ExampleConfig string
+ type Config struct {
+ 	DisplaynameTemplate    string `yaml:"displayname_template"`
+ 	InitialThreadSyncCount int    `yaml:"initial_thread_sync_count"`
++	UserAgent              string `yaml:"user_agent"`
+ 
+ 	displaynameTemplate *template.Template `yaml:"-"`
+ }
+@@ -75,4 +76,5 @@ func (c Config) FormatDisplayname(info *gvproto.Contact, contact *ProcessedConta
+ func upgradeConfig(helper up.Helper) {
+ 	helper.Copy(up.Str, "displayname_template")
+ 	helper.Copy(up.Int, "initial_thread_sync_count")
++	helper.Copy(up.Str|up.Null, "user_agent")
+ }
+diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
+index d1ffc72..afbaf76 100644
+--- a/pkg/connector/example-config.yaml
++++ b/pkg/connector/example-config.yaml
+@@ -7,3 +7,7 @@ displayname_template: "{{ or .Contact.Name .Name }}"
+ # Number of threads to sync when connecting to Google Voice. Threads are fetched in pages of 20.
+ # Set to -1 to sync all threads.
+ initial_thread_sync_count: 20
++# The browser people sign in to Google with, which the bridge then uses the
++# session as: its user agent. It must be a browser that sends no client hints
++# (Safari, Firefox). Leave empty to use Chrome on Linux.
++user_agent:
+diff --git a/pkg/connector/login.go b/pkg/connector/login.go
+index 8008839..4066d5d 100644
+--- a/pkg/connector/login.go
++++ b/pkg/connector/login.go
+@@ -115,6 +115,7 @@ func (gl *GVLogin) Cancel() {}
+ 
+ func (gl *GVLogin) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
+ 	cli := libgv.NewClient(cookies)
++	cli.UserAgent = gl.Main.Config.UserAgent
+ 	acc, err := cli.GetAccount(ctx)
+ 	if err != nil {
+ 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get account")
+diff --git a/pkg/libgv/client.go b/pkg/libgv/client.go
+index b7a66d5..ea05948 100644
+--- a/pkg/libgv/client.go
++++ b/pkg/libgv/client.go
+@@ -36,6 +36,10 @@ import (
+ type Client struct {
+ 	HTTP     *http.Client
+ 	AuthUser string
++	// UserAgent is the browser the account was signed in with, which the
++	// session goes on being used as. It is one that sends no client hints
++	// (Safari, Firefox). Empty means UserAgent: Chrome on Linux.
++	UserAgent string
+ 
+ 	EventHandler func(context.Context, any)
+ 
+@@ -51,6 +55,14 @@ func NewClient(cookies map[string]string) *Client {
+ 	}
+ }
+ 
++// GetUserAgent is the user agent requests are sent with.
++func (c *Client) GetUserAgent() string {
++	if c.UserAgent != "" {
++		return c.UserAgent
++	}
++	return UserAgent
++}
++
+ func (c *Client) GetCookies() map[string]string {
+ 	c.cookiesLock.RLock()
+ 	defer c.cookiesLock.RUnlock()
+diff --git a/pkg/libgv/constants.go b/pkg/libgv/constants.go
+index 4ca1a50..ca42b25 100644
+--- a/pkg/libgv/constants.go
++++ b/pkg/libgv/constants.go
+@@ -18,6 +18,7 @@ package libgv
+ 
+ import (
+ 	"net/url"
++	"strings"
+ )
+ 
+ const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+@@ -33,6 +34,23 @@ var ClientDetails = url.Values{
+ 	"userAgent":  {UserAgent},
+ }.Encode()
+ 
++// MakeClientDetails is X-ClientDetails as the web client sends it from a
++// browser with this user agent: navigator.appVersion, platform and userAgent.
++func MakeClientDetails(userAgent string) string {
++	platform := "Linux x86_64"
++	switch {
++	case strings.Contains(userAgent, "Macintosh"):
++		platform = "MacIntel"
++	case strings.Contains(userAgent, "Windows"):
++		platform = "Win32"
++	}
++	return url.Values{
++		"appVersion": {strings.TrimPrefix(userAgent, "Mozilla/")},
++		"platform":   {platform},
++		"userAgent":  {userAgent},
++	}.Encode()
++}
++
+ const (
+ 	ContentTypeProtobuf  = "application/x-protobuf"
+ 	ContentTypePBLite    = "application/json+protobuf"
+diff --git a/pkg/libgv/request.go b/pkg/libgv/request.go
+index 5451bf3..acf3ee4 100644
+--- a/pkg/libgv/request.go
++++ b/pkg/libgv/request.go
+@@ -47,14 +47,19 @@ func SAPISIDHash(origin, sapisid string) string {
+ }
+ 
+ func (c *Client) prepareHeaders(req *http.Request) {
+-	req.Header.Set("Sec-Ch-Ua", CHUserAgent)
+-	req.Header.Set("Sec-Ch-Ua-Platform", CHPlatform)
+-	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+-	req.Header.Set("User-Agent", UserAgent)
++	clientDetails := ClientDetails
++	if c.UserAgent == "" {
++		req.Header.Set("Sec-Ch-Ua", CHUserAgent)
++		req.Header.Set("Sec-Ch-Ua-Platform", CHPlatform)
++		req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
++	} else {
++		clientDetails = MakeClientDetails(c.UserAgent)
++	}
++	req.Header.Set("User-Agent", c.GetUserAgent())
+ 	req.Header.Set("X-Goog-AuthUser", c.AuthUser)
+ 	if req.URL.Host == APIDomain {
+ 		req.Header.Set("X-Client-Version", ClientVersion)
+-		req.Header.Set("X-ClientDetails", ClientDetails)
++		req.Header.Set("X-ClientDetails", clientDetails)
+ 		req.Header.Set("X-JavaScript-User-Agent", JavaScriptUserAgent)
+ 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+ 		req.Header.Set("X-Goog-Encode-Response-If-Executable", "base64")
+diff --git a/pkg/libgv/useragent_test.go b/pkg/libgv/useragent_test.go
+new file mode 100644
+index 0000000..c0487af
+--- /dev/null
++++ b/pkg/libgv/useragent_test.go
+@@ -0,0 +1,43 @@
++package libgv
++
++import (
++	"net/http"
++	"net/url"
++	"testing"
++)
++
++const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15"
++
++func headersFor(c *Client) http.Header {
++	req, _ := http.NewRequest(http.MethodGet, "https://"+APIDomain+"/voice/v1/voiceclient/account/get", nil)
++	c.prepareHeaders(req)
++	return req.Header
++}
++
++func TestDefaultIsChromeOnLinux(t *testing.T) {
++	h := headersFor(NewClient(nil))
++	if h.Get("User-Agent") != UserAgent || h.Get("Sec-Ch-Ua") != CHUserAgent || h.Get("X-ClientDetails") != ClientDetails {
++		t.Fatalf("default headers changed: %v", h)
++	}
++}
++
++func TestSignInBrowserUserAgent(t *testing.T) {
++	c := NewClient(nil)
++	c.UserAgent = safari
++	h := headersFor(c)
++	if h.Get("User-Agent") != safari {
++		t.Fatalf("User-Agent = %q", h.Get("User-Agent"))
++	}
++	for _, name := range []string{"Sec-Ch-Ua", "Sec-Ch-Ua-Platform", "Sec-Ch-Ua-Mobile"} {
++		if v := h.Get(name); v != "" {
++			t.Errorf("%s = %q, Safari sends none", name, v)
++		}
++	}
++	details, err := url.ParseQuery(h.Get("X-ClientDetails"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if details.Get("platform") != "MacIntel" || details.Get("userAgent") != safari || details.Get("appVersion") != safari[len("Mozilla/"):] {
++		t.Fatalf("X-ClientDetails = %v", details)
++	}
++}

@@ -1,0 +1,171 @@
+diff --git a/pkg/connector/chatinfo.go b/pkg/connector/chatinfo.go
+index 54402aa..fa9abee 100644
+--- a/pkg/connector/chatinfo.go
++++ b/pkg/connector/chatinfo.go
+@@ -238,7 +238,12 @@ func (m *MetaClient) makeWADirectChatInfo(ctx context.Context, recipient types.J
+ }
+ 
+ func (m *MetaClient) wrapChatInfo(tbl table.ThreadInfo) *bridgev2.ChatInfo {
+-	chatInfo := m.makeMinimalChatInfo(tbl.GetThreadKey(), tbl.GetThreadType(), tbl.GetParentThreadKey())
++	threadType := tbl.GetThreadType()
++	if threadType == table.GROUP_THREAD && tbl.GetParentThreadKey() == marketplaceFolderThreadKey {
++		// Meta lists marketplace chats as plain groups too (see VerifyThreadExistsEvent.isMarketplace).
++		threadType = table.MARKETPLACE
++	}
++	chatInfo := m.makeMinimalChatInfo(tbl.GetThreadKey(), threadType, tbl.GetParentThreadKey())
+ 	if *chatInfo.Type != database.RoomTypeDM {
+ 		if tbl.GetThreadName() != "" {
+ 			chatInfo.Name = ptr.Ptr(tbl.GetThreadName())
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index c9d81f9..f689522 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -70,6 +70,7 @@ type MetaClient struct {
+ 	connectWaiter         *exsync.Event
+ 	e2eeConnectWaiter     *exsync.Event
+ 	firstE2EEConnectDone  bool
++	marketplaceSynced     atomic.Bool
+ 
+ 	lastStateSave     time.Time
+ 	lastStateSaveLock sync.Mutex
+diff --git a/pkg/connector/handlemeta.go b/pkg/connector/handlemeta.go
+index 7bb7123..1e98d2b 100644
+--- a/pkg/connector/handlemeta.go
++++ b/pkg/connector/handlemeta.go
+@@ -94,6 +94,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
+ 			log.Debug().Msg("Handling cached initial table")
+ 			m.parseAndQueueTable(ctx, tbl, true)
+ 		}
++		m.startMarketplaceSync(ctx, true)
+ 		// Start thread backfill in background after initial sync
+ 		go func() {
+ 			if err := m.StartThreadBackfill(ctx); err != nil {
+@@ -125,6 +126,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
+ 		m.connectWaiter.Set()
+ 		m.requestedThreads.Clear()
+ 		m.retryPendingPolls(ctx)
++		m.startMarketplaceSync(ctx, false)
+ 		if m.metaState.StateEvent != status.StateBadCredentials {
+ 			m.metaState = status.BridgeState{StateEvent: status.StateConnected}
+ 			m.sendBridgeState(m.metaState)
+diff --git a/pkg/connector/marketplacesync.go b/pkg/connector/marketplacesync.go
+new file mode 100644
+index 0000000..e2480d1
+--- /dev/null
++++ b/pkg/connector/marketplacesync.go
+@@ -0,0 +1,83 @@
++package connector
++
++import (
++	"context"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++)
++
++// Marketplace chats live in their own folder (thread key -12). On connect the
++// bridge fetches threads only for the folders the Facebook page lists, and
++// Facebook doesn't list that one, so chats that were already there never got
++// portals. Fetch the folder's newest pages after connecting instead.
++const marketplaceFolderPages = 5
++
++// startMarketplaceSync fetches the marketplace folder after every full connect,
++// and after the first reconnect of this client, which is how a start from the
++// cached connection state shows up (it skips the initial thread fetch).
++func (m *MetaClient) startMarketplaceSync(ctx context.Context, fullConnect bool) {
++	if !m.LoginMeta.Platform.IsMessenger() || m.LoginMeta.Platform.IsMessengerLite() {
++		return
++	}
++	if fullConnect {
++		m.marketplaceSynced.Store(true)
++	} else if !m.marketplaceSynced.CompareAndSwap(false, true) {
++		return
++	}
++	go m.syncMarketplaceFolder(ctx)
++}
++
++func (m *MetaClient) syncMarketplaceFolder(ctx context.Context) {
++	log := m.UserLogin.Log.With().Str("action", "sync marketplace folder").Logger()
++	ctx = log.WithContext(ctx)
++	cli := m.Client
++	if cli == nil {
++		return
++	}
++	refThread, refTimestamp := int64(0), int64(9999999999999)
++	// Meta mostly sends the threads through the sync stream rather than in
++	// the response, so the response count is only a hint.
++	threadsInResponse, pages := 0, 0
++	for pages < marketplaceFolderPages && ctx.Err() == nil {
++		tbl, err := cli.ExecuteTasks(ctx, &socket.FetchThreadsTask{
++			ParentThreadKey:            marketplaceFolderThreadKey,
++			ReferenceThreadKey:         refThread,
++			ReferenceActivityTimestamp: refTimestamp,
++			Cursor:                     cli.GetCursor(1),
++			SyncGroup:                  1,
++		})
++		if err != nil {
++			log.Err(err).Int("page", pages).Msg("Failed to fetch marketplace threads")
++			return
++		} else if tbl == nil {
++			break
++		}
++		pages++
++		threadsInResponse += len(tbl.LSDeleteThenInsertThread)
++		rng := takeFolderThreadRange(tbl, marketplaceFolderThreadKey)
++		m.parseAndQueueTable(ctx, tbl, false)
++		if rng == nil || !rng.HasMoreBefore ||
++			(rng.MinThreadKey == refThread && rng.MinLastActivityTimestampMS == refTimestamp) {
++			break
++		}
++		refThread, refTimestamp = rng.MinThreadKey, rng.MinLastActivityTimestampMS
++	}
++	log.Info().Int("pages", pages).Int("threads_in_response", threadsInResponse).Msg("Requested marketplace folder threads")
++}
++
++// takeFolderThreadRange removes the folder's thread range rows from tbl and
++// returns the last one. Left in, they would move sync group 1's thread
++// pagination (FetchMoreThreads) from the inbox into this folder.
++func takeFolderThreadRange(tbl *table.LSTable, folder int64) (last *table.LSUpsertSyncGroupThreadsRange) {
++	kept := tbl.LSUpsertSyncGroupThreadsRange[:0]
++	for _, rng := range tbl.LSUpsertSyncGroupThreadsRange {
++		if rng.ParentThreadKey == folder {
++			last = rng
++		} else {
++			kept = append(kept, rng)
++		}
++	}
++	tbl.LSUpsertSyncGroupThreadsRange = kept
++	return last
++}
+diff --git a/pkg/connector/marketplacesync_test.go b/pkg/connector/marketplacesync_test.go
+new file mode 100644
+index 0000000..c60d287
+--- /dev/null
++++ b/pkg/connector/marketplacesync_test.go
+@@ -0,0 +1,26 @@
++package connector
++
++import (
++	"testing"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++)
++
++func TestTakeFolderThreadRange(t *testing.T) {
++	inbox := &table.LSUpsertSyncGroupThreadsRange{SyncGroup: 1, ParentThreadKey: -1, HasMoreBefore: true, MinThreadKey: 11}
++	first := &table.LSUpsertSyncGroupThreadsRange{SyncGroup: 1, ParentThreadKey: marketplaceFolderThreadKey, MinThreadKey: 22}
++	last := &table.LSUpsertSyncGroupThreadsRange{SyncGroup: 1, ParentThreadKey: marketplaceFolderThreadKey, HasMoreBefore: true, MinThreadKey: 33}
++	tbl := &table.LSTable{LSUpsertSyncGroupThreadsRange: []*table.LSUpsertSyncGroupThreadsRange{first, inbox, last}}
++
++	got := takeFolderThreadRange(tbl, marketplaceFolderThreadKey)
++	if got != last {
++		t.Fatalf("got range %+v, want the folder's last one", got)
++	}
++	if len(tbl.LSUpsertSyncGroupThreadsRange) != 1 || tbl.LSUpsertSyncGroupThreadsRange[0] != inbox {
++		t.Fatalf("table keeps %+v, want only the inbox range", tbl.LSUpsertSyncGroupThreadsRange)
++	}
++
++	if got := takeFolderThreadRange(&table.LSTable{}, marketplaceFolderThreadKey); got != nil {
++		t.Fatalf("got %+v from an empty table, want nil", got)
++	}
++}

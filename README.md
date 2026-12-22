@@ -127,6 +127,7 @@ OnceMsg builds some upstream code with small fixes on top. Every patch it ships 
 |---|---|---|
 | `patches/meta/` | [mautrix/meta](https://github.com/mautrix/meta), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-meta=<patched checkout>` |
 | `patches/slack/` | [mautrix/slack](https://github.com/mautrix/slack), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-slack=<patched checkout>` |
+| `patches/gvoice/` | [mautrix/gvoice](https://github.com/mautrix/gvoice), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-gvoice=<patched checkout>` |
 | `patches/discord/` | [mautrix/discord](https://github.com/mautrix/discord), shipped as its own `mautrix-discord` binary | `DISCORD_BRANCH` / `DISCORD_COMMIT` in `versions.env` |
 | `patches/continuwuity/` | [Continuwuity](https://forgejo.ellis.link/continuwuation/continuwuity) (Apache-2.0), the homeserver | `CONTINUWUITY_REF` in `versions.env` |
 

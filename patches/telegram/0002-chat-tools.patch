@@ -1,0 +1,335 @@
+diff --git a/pkg/connector/chattools.go b/pkg/connector/chattools.go
+new file mode 100644
+index 00000000..3de465f7
+--- /dev/null
++++ b/pkg/connector/chattools.go
+@@ -0,0 +1,292 @@
++// mautrix-telegram - A Matrix-Telegram puppeting bridge.
++// Copyright (C) 2026 OnceMsg
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package connector
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strconv"
++	"time"
++
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
++	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
++)
++
++// The chat tools OnceMsg's provisioning endpoints look for (pins, presence,
++// search on Telegram's servers, custom emoji to react with).
++
++const (
++	pinnedLimit = 100
++	// Emoji packs read for the picker: each is a request of its own.
++	maxEmojiPacks = 30
++)
++
++func (tc *TelegramClient) PinMessage(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID, pinned bool) error {
++	if !tc.IsLoggedIn() {
++		return bridgev2.ErrNotLoggedIn
++	}
++	peer, _, err := tc.inputPeerForPortalID(ctx, portal.ID)
++	if err != nil {
++		return err
++	}
++	_, id, err := ids.ParseMessageID(messageID)
++	if err != nil {
++		return err
++	}
++	_, err = tc.client.API().MessagesUpdatePinnedMessage(ctx, &tg.MessagesUpdatePinnedMessageRequest{
++		Silent: true,
++		Unpin:  !pinned,
++		Peer:   peer,
++		ID:     id,
++	})
++	return tc.humaniseSendError(err)
++}
++
++// messagesIn searches one chat (or one topic of a forum), newest first.
++func (tc *TelegramClient) messagesIn(ctx context.Context, portal *bridgev2.Portal, query string, filter tg.MessagesFilterClass, limit int) (tg.ModifiedMessagesMessages, error) {
++	peer, topicID, err := tc.inputPeerForPortalID(ctx, portal.ID)
++	if err != nil {
++		return nil, err
++	}
++	req := &tg.MessagesSearchRequest{Peer: peer, Q: query, Filter: filter, Limit: limit}
++	if topicID > 0 {
++		req.SetTopMsgID(topicID)
++	}
++	resp, err := tc.client.API().MessagesSearch(ctx, req)
++	return modifiedMessages(resp, err)
++}
++
++func modifiedMessages(resp tg.MessagesMessagesClass, err error) (tg.ModifiedMessagesMessages, error) {
++	if err != nil {
++		return nil, err
++	}
++	messages, ok := resp.AsModified()
++	if !ok {
++		return nil, fmt.Errorf("unexpected response type %T", resp)
++	}
++	return messages, nil
++}
++
++func (tc *TelegramClient) PinnedMessages(ctx context.Context, portal *bridgev2.Portal) ([]networkid.MessageID, error) {
++	if !tc.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	resp, err := tc.messagesIn(ctx, portal, "", &tg.InputMessagesFilterPinned{}, pinnedLimit)
++	if err != nil {
++		return nil, err
++	}
++	out := make([]networkid.MessageID, 0, len(resp.GetMessages()))
++	for _, msg := range resp.GetMessages() {
++		if _, ok := msg.(*tg.MessageEmpty); !ok {
++			out = append(out, ids.GetMessageIDFromMessage(msg))
++		}
++	}
++	return out, nil
++}
++
++func (tc *TelegramClient) UserPresence(ctx context.Context, userID networkid.UserID) (string, time.Time, error) {
++	if !tc.IsLoggedIn() {
++		return "", time.Time{}, bridgev2.ErrNotLoggedIn
++	}
++	peerType, id, err := ids.ParseUserID(userID)
++	if err != nil || peerType != ids.PeerTypeUser {
++		return "", time.Time{}, err
++	}
++	accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeUser, id)
++	if err != nil {
++		return "", time.Time{}, fmt.Errorf("failed to get user access hash: %w", err)
++	}
++	users, err := tc.client.API().UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUser{UserID: id, AccessHash: accessHash}})
++	if err != nil {
++		return "", time.Time{}, err
++	} else if len(users) == 0 {
++		return "", time.Time{}, nil
++	}
++	user, ok := users[0].(*tg.User)
++	if !ok || user.Bot {
++		return "", time.Time{}, nil
++	}
++	state, lastSeen := presenceFromStatus(user.Status, time.Now())
++	return state, lastSeen, nil
++}
++
++func presenceFromStatus(status tg.UserStatusClass, now time.Time) (state string, lastSeen time.Time) {
++	switch status := status.(type) {
++	case *tg.UserStatusOnline:
++		if expires := time.Unix(int64(status.Expires), 0); expires.Before(now) {
++			return "offline", expires
++		}
++		return "online", time.Time{}
++	case *tg.UserStatusOffline:
++		return "offline", time.Unix(int64(status.WasOnline), 0)
++	// They hide the exact time; Telegram tells roughly.
++	case *tg.UserStatusRecently:
++		return "recently", time.Time{}
++	case *tg.UserStatusLastWeek:
++		return "last_week", time.Time{}
++	case *tg.UserStatusLastMonth:
++		return "last_month", time.Time{}
++	}
++	return "", time.Time{}
++}
++
++func (tc *TelegramClient) SearchMessages(ctx context.Context, portal *bridgev2.Portal, query string, limit int) ([]map[string]any, error) {
++	if !tc.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	} else if tc.metadata.IsBot {
++		return nil, errors.New("bots can't search")
++	}
++	var resp tg.ModifiedMessagesMessages
++	var err error
++	if portal != nil {
++		resp, err = tc.messagesIn(ctx, portal, query, &tg.InputMessagesFilterEmpty{}, limit)
++	} else {
++		resp, err = modifiedMessages(tc.client.API().MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
++			Q:          query,
++			Filter:     &tg.InputMessagesFilterEmpty{},
++			OffsetPeer: &tg.InputPeerEmpty{},
++			Limit:      limit,
++		}))
++	}
++	if err != nil {
++		return nil, err
++	}
++	names := map[networkid.UserID]string{}
++	for _, u := range resp.GetUsers() {
++		if user, ok := u.(*tg.User); ok {
++			name := user.FirstName
++			if user.LastName != "" {
++				name += " " + user.LastName
++			}
++			names[ids.MakeUserID(user.ID)] = name
++		}
++	}
++	for _, c := range resp.GetChats() {
++		if channel, ok := c.(*tg.Channel); ok {
++			names[ids.MakeChannelUserID(channel.ID)] = channel.Title
++		}
++	}
++	out := make([]map[string]any, 0, len(resp.GetMessages()))
++	for _, m := range resp.GetMessages() {
++		msg, ok := m.(*tg.Message)
++		if !ok {
++			continue
++		}
++		var key networkid.PortalKey
++		if portal != nil {
++			key = portal.PortalKey
++		} else {
++			key = tc.makePortalKeyFromPeer(msg.PeerID, 0)
++		}
++		sender := tc.getEventSender(msg, false).Sender
++		out = append(out, map[string]any{
++			"portal_id":       string(key.ID),
++			"portal_receiver": string(key.Receiver),
++			"message_id":      string(ids.GetMessageIDFromMessage(msg)),
++			"sender_id":       string(sender),
++			"sender_name":     names[sender],
++			"text":            msg.Message,
++			"ts":              int64(msg.Date) * 1000,
++		})
++	}
++	return out, nil
++}
++
++// CustomEmojis lists the emoji of the packs the account has. Telegram lets
++// only Premium accounts react with them.
++func (tc *TelegramClient) CustomEmojis(ctx context.Context, _ *bridgev2.Portal) ([]map[string]any, error) {
++	if !tc.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	// Also refreshes whether the account has Premium.
++	if _, err := tc.getAvailableReactions(ctx); err != nil {
++		return nil, err
++	} else if !tc.isPremiumCache.Load() {
++		return nil, nil
++	}
++	resp, err := tc.client.API().MessagesGetEmojiStickers(ctx, 0)
++	if err != nil {
++		return nil, err
++	}
++	all, ok := resp.(*tg.MessagesAllStickers)
++	if !ok {
++		return nil, nil
++	}
++	var out []map[string]any
++	for i, set := range all.Sets {
++		if i >= maxEmojiPacks {
++			break
++		}
++		resp, err := tc.client.API().MessagesGetStickerSet(ctx, &tg.MessagesGetStickerSetRequest{
++			Stickerset: &tg.InputStickerSetID{ID: set.ID, AccessHash: set.AccessHash},
++		})
++		if err != nil {
++			return nil, fmt.Errorf("failed to get emoji pack %s: %w", set.ShortName, err)
++		}
++		pack, ok := resp.(*tg.MessagesStickerSet)
++		if !ok {
++			continue
++		}
++		for _, d := range pack.Documents {
++			doc, ok := d.(*tg.Document)
++			if !ok {
++				continue
++			}
++			var alt string
++			for _, attr := range doc.Attributes {
++				if emoji, ok := attr.(*tg.DocumentAttributeCustomEmoji); ok {
++					alt = emoji.Alt
++				}
++			}
++			out = append(out, map[string]any{"id": strconv.FormatInt(doc.ID, 10), "name": alt, "pack": set.Title})
++		}
++	}
++	return out, nil
++}
++
++func (tc *TelegramClient) CustomEmojiURIs(ctx context.Context, emojiIDs []string) (map[string]string, error) {
++	if !tc.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	docIDs := make([]int64, 0, len(emojiIDs))
++	for _, s := range emojiIDs {
++		id, err := strconv.ParseInt(s, 10, 64)
++		if err != nil {
++			return nil, fmt.Errorf("invalid emoji ID %q", s)
++		}
++		docIDs = append(docIDs, id)
++	}
++	infos, err := tc.transferEmojisToMatrix(ctx, docIDs)
++	if err != nil {
++		return nil, err
++	}
++	out := make(map[string]string, len(infos))
++	for _, info := range infos {
++		// The ones that look like a Unicode emoji have no image: they are
++		// reacted with as that emoji.
++		if info.EmojiURI != "" {
++			out[strconv.FormatInt(info.DocumentID, 10)] = string(info.EmojiURI)
++		} else if info.Emoji != "" && info.DocumentID != 0 {
++			out[strconv.FormatInt(info.DocumentID, 10)] = info.Emoji
++		}
++	}
++	return out, nil
++}
+diff --git a/pkg/connector/chattools_test.go b/pkg/connector/chattools_test.go
+new file mode 100644
+index 00000000..41717466
+--- /dev/null
++++ b/pkg/connector/chattools_test.go
+@@ -0,0 +1,31 @@
++package connector
++
++import (
++	"testing"
++	"time"
++
++	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
++)
++
++func TestPresenceFromStatus(t *testing.T) {
++	now := time.Unix(1_800_000_000, 0)
++	for _, tt := range []struct {
++		status tg.UserStatusClass
++		state  string
++		seen   int64
++	}{
++		{&tg.UserStatusOnline{Expires: 1_800_000_060}, "online", 0},
++		{&tg.UserStatusOnline{Expires: 1_799_999_940}, "offline", 1_799_999_940},
++		{&tg.UserStatusOffline{WasOnline: 1_799_990_000}, "offline", 1_799_990_000},
++		{&tg.UserStatusRecently{}, "recently", 0},
++		{&tg.UserStatusLastWeek{}, "last_week", 0},
++		{&tg.UserStatusLastMonth{}, "last_month", 0},
++		{&tg.UserStatusEmpty{}, "", 0},
++		{nil, "", 0},
++	} {
++		state, seen := presenceFromStatus(tt.status, now)
++		if state != tt.state || (tt.seen == 0) != seen.IsZero() || (tt.seen != 0 && seen.Unix() != tt.seen) {
++			t.Errorf("%T: got %q %v", tt.status, state, seen)
++		}
++	}
++}

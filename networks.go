@@ -70,6 +70,7 @@ func (n *network) build() *mxmain.BridgeMain {
 		}
 		registerDeletePortals(m)
 		registerBotButtons(m)
+		registerChatTools(m, adaptTools)
 	}
 	return m
 }

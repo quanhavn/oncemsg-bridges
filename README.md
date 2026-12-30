@@ -23,7 +23,7 @@ Included networks:
 | `signal` | [mautrix/signal](https://github.com/mautrix/signal), only with `-tags signal` (needs `libsignal_ffi`) |
 
 The exact upstream versions are pinned in `go.mod` / `go.sum`. This module contains the glue
-(`main.go`, `networks.go`, `signal.go`, `host.go`, `deleteportals.go`); the upstream code is
+(`main.go`, `networks.go`, `signal.go`, `host.go`, `deleteportals.go`, `chattools.go`, `slacktools.go`); the upstream code is
 used as released, except for the patches listed under [Patches](#patches).
 
 There's no upstream bridge for Threads (threads.com) DMs, so this module has its own:
@@ -127,6 +127,8 @@ OnceMsg builds some upstream code with small fixes on top. Every patch it ships 
 |---|---|---|
 | `patches/meta/` | [mautrix/meta](https://github.com/mautrix/meta), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-meta=<patched checkout>` |
 | `patches/slack/` | [mautrix/slack](https://github.com/mautrix/slack), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-slack=<patched checkout>` |
+| `patches/telegram/` | [mautrix/telegram](https://github.com/mautrix/telegram), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-telegram=<patched checkout>` |
+| `patches/whatsapp/` | [mautrix/whatsapp](https://github.com/mautrix/whatsapp), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-whatsapp=<patched checkout>` |
 | `patches/gvoice/` | [mautrix/gvoice](https://github.com/mautrix/gvoice), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-gvoice=<patched checkout>` |
 | `patches/discord/` | [mautrix/discord](https://github.com/mautrix/discord), shipped as its own `mautrix-discord` binary | `DISCORD_BRANCH` / `DISCORD_COMMIT` in `versions.env` |
 | `patches/continuwuity/` | [Continuwuity](https://forgejo.ellis.link/continuwuation/continuwuity) (Apache-2.0), the homeserver | `CONTINUWUITY_REF` in `versions.env` |

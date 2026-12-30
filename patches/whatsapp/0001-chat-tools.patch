@@ -1,0 +1,304 @@
+diff --git a/pkg/connector/chattools.go b/pkg/connector/chattools.go
+new file mode 100644
+index 0000000..4378f4c
+--- /dev/null
++++ b/pkg/connector/chattools.go
+@@ -0,0 +1,185 @@
++// mautrix-whatsapp - A Matrix-WhatsApp puppeting bridge.
++// Copyright (C) 2026 OnceMsg
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package connector
++
++import (
++	"context"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/util/jsontime"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"google.golang.org/protobuf/proto"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
++	"go.mau.fi/mautrix-whatsapp/pkg/waid"
++)
++
++// The chat tools OnceMsg's provisioning endpoints look for (pins, presence).
++
++// WhatsApp pins expire: after 24 hours, 7 days or 30 days, as the person
++// pinning picks. Pins made here last the longest.
++const pinDuration = 30 * 24 * time.Hour
++
++// pinLock guards the pinned messages in portal metadata: they change from
++// incoming messages and from provisioning requests.
++var pinLock sync.Mutex
++
++// withPin returns the pinned messages after a (un)pin, newest first, without
++// the ones that have expired.
++func withPin(pins []waid.PinnedMessage, id networkid.MessageID, expires, now time.Time, pinned bool) []waid.PinnedMessage {
++	out := make([]waid.PinnedMessage, 0, len(pins)+1)
++	if pinned && expires.After(now) {
++		out = append(out, waid.PinnedMessage{ID: id, Expires: jsontime.U(expires)})
++	}
++	for _, p := range pins {
++		if p.ID != id && p.Expires.After(now) {
++			out = append(out, p)
++		}
++	}
++	return out
++}
++
++func (wa *WhatsAppClient) savePin(ctx context.Context, portal *bridgev2.Portal, id networkid.MessageID, expires time.Time, pinned bool) error {
++	pinLock.Lock()
++	defer pinLock.Unlock()
++	meta := portal.Metadata.(*waid.PortalMetadata)
++	meta.PinnedMessages = withPin(meta.PinnedMessages, id, expires, time.Now(), pinned)
++	return portal.Save(ctx)
++}
++
++// handleWAPinInChat remembers a pin or unpin someone made on WhatsApp, which has no
++// way to ask for the pinned messages later.
++func (wa *WhatsAppClient) handleWAPinInChat(ctx context.Context, evt *events.Message) {
++	pin := evt.Message.GetPinInChatMessage()
++	if pin == nil {
++		return
++	}
++	log := zerolog.Ctx(ctx).With().Str("action", "handle whatsapp pin").Str("message_id", evt.Info.ID).Logger()
++	target := msgconv.KeyToMessageID(ctx, wa.Client, evt.Info.Chat, evt.Info.Sender, pin.GetKey())
++	portal, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, wa.makeWAPortalKey(evt.Info.Chat))
++	if err != nil {
++		log.Err(err).Msg("Failed to get portal")
++		return
++	} else if portal == nil || target == "" {
++		return
++	}
++	duration := time.Duration(evt.Message.GetMessageContextInfo().GetMessageAddOnDurationInSecs()) * time.Second
++	if duration <= 0 {
++		duration = pinDuration
++	}
++	err = wa.savePin(ctx, portal, target, evt.Info.Timestamp.Add(duration), pin.GetType() == waE2E.PinInChatMessage_PIN_FOR_ALL)
++	if err != nil {
++		log.Err(err).Msg("Failed to save pinned message")
++	}
++}
++
++func (wa *WhatsAppClient) PinMessage(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID, pinned bool) error {
++	if !wa.IsLoggedIn() {
++		return bridgev2.ErrNotLoggedIn
++	}
++	target, err := waid.ParseMessageID(messageID)
++	if err != nil {
++		return err
++	}
++	portalJID, err := waid.ParsePortalID(portal.ID)
++	if err != nil {
++		return err
++	}
++	now := time.Now()
++	msg := &waE2E.Message{
++		PinInChatMessage: &waE2E.PinInChatMessage{
++			Key:               wa.Client.BuildMessageKey(target.Chat, target.Sender, target.ID),
++			Type:              waE2E.PinInChatMessage_UNPIN_FOR_ALL.Enum(),
++			SenderTimestampMS: proto.Int64(now.UnixMilli()),
++		},
++	}
++	if pinned {
++		msg.PinInChatMessage.Type = waE2E.PinInChatMessage_PIN_FOR_ALL.Enum()
++		msg.MessageContextInfo = &waE2E.MessageContextInfo{
++			MessageAddOnDurationInSecs: proto.Uint32(uint32(pinDuration / time.Second)),
++		}
++	}
++	if _, err = wa.Client.SendMessage(ctx, portalJID, msg); err != nil {
++		return wa.wrapSendError(err)
++	}
++	return wa.savePin(ctx, portal, messageID, now.Add(pinDuration), pinned)
++}
++
++func (wa *WhatsAppClient) PinnedMessages(_ context.Context, portal *bridgev2.Portal) ([]networkid.MessageID, error) {
++	pinLock.Lock()
++	defer pinLock.Unlock()
++	pins := portal.Metadata.(*waid.PortalMetadata).PinnedMessages
++	out := make([]networkid.MessageID, 0, len(pins))
++	for _, p := range pins {
++		if p.Expires.After(time.Now()) && !slices.Contains(out, p.ID) {
++			out = append(out, p.ID)
++		}
++	}
++	return out, nil
++}
++
++type presenceInfo struct {
++	online   bool
++	lastSeen time.Time
++}
++
++func (wa *WhatsAppClient) handleWAPresence(evt *events.Presence) {
++	wa.presences.Set(evt.From.ToNonAD(), presenceInfo{online: !evt.Unavailable, lastSeen: evt.LastSeen})
++}
++
++// UserPresence subscribes to a person's presence and returns what WhatsApp
++// has told so far. WhatsApp tells only accounts that are online themselves,
++// and this doesn't put the account online: that is for the person to decide.
++func (wa *WhatsAppClient) UserPresence(ctx context.Context, userID networkid.UserID) (string, time.Time, error) {
++	if !wa.IsLoggedIn() {
++		return "", time.Time{}, bridgev2.ErrNotLoggedIn
++	}
++	jid := waid.ParseUserID(userID)
++	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
++		return "", time.Time{}, nil
++	}
++	if err := wa.Client.SubscribePresence(ctx, jid); err != nil {
++		return "", time.Time{}, wrapWhatsAppError(err)
++	}
++	info, ok := wa.presences.Get(jid)
++	if !ok {
++		// It may come under the person's other address.
++		var alt types.JID
++		if jid.Server == types.HiddenUserServer {
++			alt, _ = wa.Client.Store.LIDs.GetPNForLID(ctx, jid)
++		} else {
++			alt, _ = wa.Client.Store.LIDs.GetLIDForPN(ctx, jid)
++		}
++		if info, ok = wa.presences.Get(alt); !ok || alt.IsEmpty() {
++			return "", time.Time{}, nil
++		}
++	}
++	if info.online {
++		return "online", time.Time{}, nil
++	} else if info.lastSeen.IsZero() {
++		// They hide when they were last online.
++		return "", time.Time{}, nil
++	}
++	return "offline", info.lastSeen, nil
++}
+diff --git a/pkg/connector/chattools_test.go b/pkg/connector/chattools_test.go
+new file mode 100644
+index 0000000..66f9303
+--- /dev/null
++++ b/pkg/connector/chattools_test.go
+@@ -0,0 +1,40 @@
++package connector
++
++import (
++	"testing"
++	"time"
++
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++func TestWithPin(t *testing.T) {
++	now := time.Unix(1_800_000_000, 0)
++	want := func(got []networkid.MessageID, ids ...networkid.MessageID) {
++		t.Helper()
++		if len(got) != len(ids) {
++			t.Fatalf("got %v, want %v", got, ids)
++		}
++		for i := range ids {
++			if got[i] != ids[i] {
++				t.Fatalf("got %v, want %v", got, ids)
++			}
++		}
++	}
++	list := withPin(nil, "a", now.Add(time.Hour), now, true)
++	list = withPin(list, "b", now.Add(48*time.Hour), now, true)
++	ids := func() (out []networkid.MessageID) {
++		for _, p := range list {
++			out = append(out, p.ID)
++		}
++		return
++	}
++	want(ids(), "b", "a")
++	// Two hours on, a has expired.
++	list = withPin(list, "c", now.Add(72*time.Hour), now.Add(2*time.Hour), true)
++	want(ids(), "c", "b")
++	list = withPin(list, "b", time.Time{}, now, false)
++	want(ids(), "c")
++	// An old pin that arrives after it expired changes nothing.
++	list = withPin(list, "d", now.Add(-time.Hour), now, true)
++	want(ids(), "c")
++}
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 9b3f190..2b484d4 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -51,6 +51,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
+ 
+ 		historySyncWakeup:         make(chan struct{}, 1),
+ 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
++		presences:                 exsync.NewMap[types.JID, presenceInfo](),
+ 		resyncQueue:               make(map[types.JID]resyncQueueItem),
+ 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
+ 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
+@@ -128,6 +129,7 @@ type WhatsAppClient struct {
+ 	isNewLogin         bool
+ 	pushNamesSynced    *exsync.Event
+ 	lastPresence       types.Presence
++	presences          *exsync.Map[types.JID, presenceInfo]
+ 	blocklistLock      sync.Mutex
+ 
+ 	disableNewsletter bool
+diff --git a/pkg/connector/handlewhatsapp.go b/pkg/connector/handlewhatsapp.go
+index e6174b9..5190e70 100644
+--- a/pkg/connector/handlewhatsapp.go
++++ b/pkg/connector/handlewhatsapp.go
+@@ -88,6 +88,8 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
+ 		success = wa.handleWAMessage(ctx, evt)
+ 	case *events.Receipt:
+ 		success = wa.handleWAReceipt(ctx, evt)
++	case *events.Presence:
++		wa.handleWAPresence(evt)
+ 	case *events.ChatPresence:
+ 		wa.handleWAChatPresence(ctx, evt)
+ 	case *events.UndecryptableMessage:
+@@ -346,6 +348,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
+ 		Any("info", evt.Info).
+ 		Any("payload", evt.Message).
+ 		Msg("Received WhatsApp message")
++	wa.handleWAPinInChat(ctx, evt)
+ 	if evt.Info.IsFromMe &&
+ 		evt.Message.GetProtocolMessage().GetHistorySyncNotification() != nil &&
+ 		wa.Main.Bridge.Config.Backfill.Enabled {
+diff --git a/pkg/waid/dbmeta.go b/pkg/waid/dbmeta.go
+index b1a47e0..9e313cc 100644
+--- a/pkg/waid/dbmeta.go
++++ b/pkg/waid/dbmeta.go
+@@ -27,6 +27,7 @@ import (
+ 	"go.mau.fi/util/random"
+ 	"go.mau.fi/whatsmeow/appstate"
+ 	"go.mau.fi/whatsmeow/types"
++	"maunium.net/go/mautrix/bridgev2/networkid"
+ )
+ 
+ type UserLoginMetadata struct {
+@@ -133,6 +134,13 @@ type PortalMetadata struct {
+ 	CommunityAnnouncementGroup bool                 `json:"is_cag,omitzero"`
+ 	AddressingMode             types.AddressingMode `json:"addressing_mode,omitempty"`
+ 	LIDMigrationAttempted      bool                 `json:"lid_migration_attempted,omitzero"`
++	PinnedMessages             []PinnedMessage      `json:"pinned_messages,omitempty"`
++}
++
++// PinnedMessage is a message pinned in a chat until it expires.
++type PinnedMessage struct {
++	ID      networkid.MessageID `json:"id"`
++	Expires jsontime.Unix       `json:"expires"`
+ }
+ 
+ type GhostMetadata struct {

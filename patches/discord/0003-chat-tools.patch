@@ -1,0 +1,858 @@
+diff --git a/cmd/mautrix-discord/chattools.go b/cmd/mautrix-discord/chattools.go
+new file mode 100644
+index 0000000..d90fba5
+--- /dev/null
++++ b/cmd/mautrix-discord/chattools.go
+@@ -0,0 +1,458 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"slices"
++	"time"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/util/exhttp"
++	"maunium.net/go/mautrix"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/event"
++	"maunium.net/go/mautrix/id"
++)
++
++// What a network client can do beyond bridgev2: things people do in the
++// network's own app that Matrix events don't carry. A client has a tool when
++// it (or its adapter) implements the interface; the app asks which ones and
++// hides the rest, so nothing looks done that the network never heard of.
++//
++// The interfaces use plain types only: the implementations live in patches to
++// the upstream bridges (sidecars/patches/), which can't import this module.
++type (
++	messagePinner interface {
++		PinMessage(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID, pinned bool) error
++	}
++	// pinLister reads the pinned messages off the network, newest first. A
++	// pinner without it (WhatsApp) keeps the room's state up to date itself.
++	pinLister interface {
++		PinnedMessages(ctx context.Context, portal *bridgev2.Portal) ([]networkid.MessageID, error)
++	}
++	// presenceReader reports a person's state: online, away, offline, recently,
++	// last_week, last_month, or "" when the network doesn't tell. lastSeen is
++	// zero when unknown.
++	presenceReader interface {
++		UserPresence(ctx context.Context, userID networkid.UserID) (state string, lastSeen time.Time, err error)
++	}
++	// messageSearcher searches on the network's servers, in one chat or (with
++	// a nil portal) all of them. Each result has portal_id, portal_receiver,
++	// message_id, sender_id, sender_name, text and ts (ms).
++	messageSearcher interface {
++		SearchMessages(ctx context.Context, portal *bridgev2.Portal, query string, limit int) ([]map[string]any, error)
++	}
++	// emojiLister lists the custom emoji the account can react with in a chat
++	// (id, name, pack), and turns ids into mxc:// URIs that reactions take.
++	emojiLister interface {
++		CustomEmojis(ctx context.Context, portal *bridgev2.Portal) ([]map[string]any, error)
++		CustomEmojiURIs(ctx context.Context, ids []string) (map[string]string, error)
++	}
++)
++
++type respChatTools struct {
++	Pins         bool `json:"pins"`
++	Presence     bool `json:"presence"`
++	Search       bool `json:"search"`
++	CustomEmojis bool `json:"custom_emojis"`
++}
++
++type respPins struct {
++	EventIDs []id.EventID `json:"event_ids"`
++	// Pinned messages that are not in the bridged history.
++	Missing int `json:"missing"`
++}
++
++type reqPin struct {
++	EventID id.EventID `json:"event_id"`
++	Pinned  bool       `json:"pinned"`
++}
++
++type respPresence struct {
++	State    string `json:"state"`
++	LastSeen int64  `json:"last_seen,omitempty"`
++}
++
++type reqSearch struct {
++	Query  string    `json:"query"`
++	RoomID id.RoomID `json:"room_id,omitempty"`
++	Limit  int       `json:"limit,omitempty"`
++}
++
++type searchResult struct {
++	RoomID id.RoomID `json:"room_id,omitempty"`
++	// Empty when the message is not in the bridged history.
++	EventID    id.EventID `json:"event_id,omitempty"`
++	Sender     id.UserID  `json:"sender,omitempty"`
++	SenderName string     `json:"sender_name,omitempty"`
++	Text       string     `json:"text"`
++	TS         int64      `json:"ts"`
++}
++
++type chatTools struct {
++	m *mxmain.BridgeMain
++	// adapt returns what implements the tools for a client: the client itself,
++	// or a wrapper when the upstream bridge needs no patch for them.
++	adapt func(bridgev2.NetworkAPI) any
++}
++
++// registerChatTools adds the chat tools to the provisioning API, all under
++// /_matrix/provision/v3:
++//
++//	GET  /chat_tools/{roomID}      which tools the chat's network has
++//	GET  /pins/{roomID}            pinned messages, also written to the room's state
++//	POST /pins/{roomID}            pin or unpin one on the network
++//	GET  /presence/{roomID}        whether the other person of a DM is online
++//	POST /search_messages          search on the network's servers
++//	GET  /custom_emojis/{roomID}   custom emoji to react with
++//	POST /custom_emojis/{roomID}   their images, by id
++func registerChatTools(m *mxmain.BridgeMain, adapt func(bridgev2.NetworkAPI) any) {
++	if m.Matrix == nil || m.Matrix.Provisioning == nil || m.Matrix.Provisioning.Router == nil {
++		return
++	}
++	defer func() {
++		// A newer bridge with its own route of that name: keep theirs.
++		if err := recover(); err != nil && m.Log != nil {
++			m.Log.Warn().Any("error", err).Msg("Not adding all chat tool endpoints")
++		}
++	}()
++	t := &chatTools{m: m, adapt: adapt}
++	router := m.Matrix.Provisioning.Router
++	router.HandleFunc("GET /v3/chat_tools/{roomID}", t.getTools)
++	router.HandleFunc("GET /v3/pins/{roomID}", t.getPins)
++	router.HandleFunc("POST /v3/pins/{roomID}", t.setPin)
++	router.HandleFunc("GET /v3/presence/{roomID}", t.getPresence)
++	router.HandleFunc("POST /v3/search_messages", t.search)
++	router.HandleFunc("GET /v3/custom_emojis/{roomID}", t.listEmojis)
++	router.HandleFunc("POST /v3/custom_emojis/{roomID}", t.resolveEmojis)
++}
++
++// chat finds the portal of a room and the tools of the account in it. It
++// answers the request itself (and returns nil) when there is none.
++func (t *chatTools) chat(w http.ResponseWriter, r *http.Request, roomID id.RoomID) (*bridgev2.Portal, any) {
++	ctx := r.Context()
++	portal, err := t.m.Bridge.GetPortalByMXID(ctx, roomID)
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Stringer("room_id", roomID).Msg("Failed to get portal")
++		mautrix.MUnknown.WithMessage("Failed to get the chat").Write(w)
++		return nil, nil
++	} else if portal == nil {
++		mautrix.MNotFound.WithMessage("This chat is not bridged").Write(w)
++		return nil, nil
++	}
++	login, _, err := portal.FindPreferredLogin(ctx, t.m.Matrix.Provisioning.GetUser(r), false)
++	if err != nil || login == nil || login.Client == nil {
++		mautrix.MForbidden.WithMessage("No account of yours is in this chat").Write(w)
++		return nil, nil
++	}
++	return portal, t.adapt(login.Client)
++}
++
++func unsupported(w http.ResponseWriter) {
++	mautrix.MUnrecognized.WithMessage("This network can't do that").Write(w)
++}
++
++func (t *chatTools) fail(w http.ResponseWriter, r *http.Request, err error, what string) {
++	zerolog.Ctx(r.Context()).Err(err).Msg(what)
++	if errors.Is(err, bridgev2.ErrNotLoggedIn) {
++		mautrix.MForbidden.WithMessage("The account is not connected").Write(w)
++		return
++	}
++	mautrix.MUnknown.WithMessage(err.Error()).Write(w)
++}
++
++func (t *chatTools) getTools(w http.ResponseWriter, r *http.Request) {
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	_, pins := tools.(messagePinner)
++	_, presence := tools.(presenceReader)
++	_, search := tools.(messageSearcher)
++	_, emojis := tools.(emojiLister)
++	exhttp.WriteJSONResponse(w, http.StatusOK, &respChatTools{
++		Pins:         pins,
++		Presence:     presence && portal.OtherUserID != "",
++		Search:       search,
++		CustomEmojis: emojis,
++	})
++}
++
++func (t *chatTools) pinnedState(ctx context.Context, roomID id.RoomID) ([]id.EventID, error) {
++	var content event.PinnedEventsEventContent
++	err := t.m.Matrix.Bot.StateEvent(ctx, roomID, event.StatePinnedEvents, "", &content)
++	if errors.Is(err, mautrix.MNotFound) {
++		return []id.EventID{}, nil
++	} else if err != nil {
++		return nil, err
++	}
++	return slices.DeleteFunc(content.Pinned, func(e id.EventID) bool { return e == "" }), nil
++}
++
++func (t *chatTools) setPinnedState(ctx context.Context, roomID id.RoomID, pinned []id.EventID) error {
++	_, err := t.m.Bridge.Bot.SendState(ctx, roomID, event.StatePinnedEvents, "", &event.Content{
++		Parsed: &event.PinnedEventsEventContent{Pinned: pinned},
++	}, time.Now())
++	return err
++}
++
++func (t *chatTools) getPins(w http.ResponseWriter, r *http.Request) {
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	if _, ok := tools.(messagePinner); !ok {
++		unsupported(w)
++		return
++	}
++	ctx := r.Context()
++	current, err := t.pinnedState(ctx, portal.MXID)
++	if err != nil {
++		t.fail(w, r, err, "Failed to get pinned events")
++		return
++	}
++	lister, ok := tools.(pinLister)
++	if !ok {
++		exhttp.WriteJSONResponse(w, http.StatusOK, &respPins{EventIDs: current})
++		return
++	}
++	remote, err := lister.PinnedMessages(ctx, portal)
++	if err != nil {
++		t.fail(w, r, err, "Failed to get pinned messages")
++		return
++	}
++	resp := respPins{EventIDs: []id.EventID{}}
++	for _, msgID := range remote {
++		part, err := t.m.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, msgID)
++		if err != nil {
++			t.fail(w, r, err, "Failed to get pinned message from database")
++			return
++		} else if part == nil || part.Room != portal.PortalKey || part.HasFakeMXID() {
++			resp.Missing++
++		} else {
++			resp.EventIDs = append(resp.EventIDs, part.MXID)
++		}
++	}
++	if !slices.Equal(current, resp.EventIDs) {
++		if err = t.setPinnedState(ctx, portal.MXID, resp.EventIDs); err != nil {
++			zerolog.Ctx(ctx).Err(err).Msg("Failed to save pinned messages in room")
++		}
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, &resp)
++}
++
++func (t *chatTools) setPin(w http.ResponseWriter, r *http.Request) {
++	var req reqPin
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.EventID == "" {
++		mautrix.MBadJSON.WithMessage("Invalid request body").Write(w)
++		return
++	}
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	pinner, ok := tools.(messagePinner)
++	if !ok {
++		unsupported(w)
++		return
++	}
++	ctx := r.Context()
++	part, err := t.m.Bridge.DB.Message.GetPartByMXID(ctx, req.EventID)
++	if err != nil {
++		t.fail(w, r, err, "Failed to get message to pin")
++		return
++	} else if part == nil || part.Room != portal.PortalKey {
++		mautrix.MNotFound.WithMessage("The bridge does not know this message").Write(w)
++		return
++	}
++	if err = pinner.PinMessage(ctx, portal, part.ID, req.Pinned); err != nil {
++		t.fail(w, r, err, "Failed to pin message")
++		return
++	}
++	pinned, err := t.pinnedState(ctx, portal.MXID)
++	if err == nil {
++		pinned = withPin(pinned, req.EventID, req.Pinned)
++		err = t.setPinnedState(ctx, portal.MXID, pinned)
++	}
++	if err != nil {
++		// The network has it; the next look at the pins catches up.
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to save pinned messages in room")
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, &respPins{EventIDs: pinned})
++}
++
++// withPin adds a message to the front of the pinned ones, or takes it out.
++func withPin(pinned []id.EventID, evt id.EventID, add bool) []id.EventID {
++	out := make([]id.EventID, 0, len(pinned)+1)
++	if add {
++		out = append(out, evt)
++	}
++	for _, e := range pinned {
++		if e != evt {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++func (t *chatTools) getPresence(w http.ResponseWriter, r *http.Request) {
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	reader, ok := tools.(presenceReader)
++	if !ok || portal.OtherUserID == "" {
++		unsupported(w)
++		return
++	}
++	state, lastSeen, err := reader.UserPresence(r.Context(), portal.OtherUserID)
++	if err != nil {
++		t.fail(w, r, err, "Failed to get presence")
++		return
++	}
++	resp := respPresence{State: state}
++	if !lastSeen.IsZero() {
++		resp.LastSeen = lastSeen.UnixMilli()
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, &resp)
++}
++
++func (t *chatTools) search(w http.ResponseWriter, r *http.Request) {
++	var req reqSearch
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Query == "" {
++		mautrix.MBadJSON.WithMessage("Invalid request body").Write(w)
++		return
++	}
++	if req.Limit <= 0 || req.Limit > 100 {
++		req.Limit = 50
++	}
++	ctx := r.Context()
++	results := []searchResult{}
++	if req.RoomID != "" {
++		portal, tools := t.chat(w, r, req.RoomID)
++		if portal == nil {
++			return
++		}
++		searcher, ok := tools.(messageSearcher)
++		if !ok {
++			unsupported(w)
++			return
++		}
++		found, err := searcher.SearchMessages(ctx, portal, req.Query, req.Limit)
++		if err != nil {
++			t.fail(w, r, err, "Failed to search messages")
++			return
++		}
++		results = t.searchResults(ctx, portal, found)
++	} else {
++		able := false
++		var firstErr error
++		for _, login := range t.m.Matrix.Provisioning.GetUser(r).GetUserLogins() {
++			if login.Client == nil || !login.Client.IsLoggedIn() {
++				continue
++			}
++			searcher, ok := t.adapt(login.Client).(messageSearcher)
++			if !ok {
++				continue
++			}
++			able = true
++			found, err := searcher.SearchMessages(ctx, nil, req.Query, req.Limit)
++			if err != nil {
++				zerolog.Ctx(ctx).Err(err).Str("login_id", string(login.ID)).Msg("Failed to search messages")
++				firstErr = errors.Join(firstErr, err)
++				continue
++			}
++			results = append(results, t.searchResults(ctx, nil, found)...)
++		}
++		if !able {
++			unsupported(w)
++			return
++		} else if len(results) == 0 && firstErr != nil {
++			t.fail(w, r, firstErr, "Failed to search messages")
++			return
++		}
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, map[string]any{"results": results})
++}
++
++func (t *chatTools) searchResults(ctx context.Context, portal *bridgev2.Portal, found []map[string]any) []searchResult {
++	out := make([]searchResult, 0, len(found))
++	for _, f := range found {
++		str := func(key string) string { s, _ := f[key].(string); return s }
++		in := portal
++		if in == nil {
++			key := networkid.PortalKey{ID: networkid.PortalID(str("portal_id")), Receiver: networkid.UserLoginID(str("portal_receiver"))}
++			in, _ = t.m.Bridge.GetExistingPortalByKey(ctx, key)
++			if in == nil || in.MXID == "" {
++				// A chat that is not in OnceMsg: nowhere to open it.
++				continue
++			}
++		}
++		ts, _ := f["ts"].(int64)
++		res := searchResult{RoomID: in.MXID, SenderName: str("sender_name"), Text: str("text"), TS: ts}
++		if sender := str("sender_id"); sender != "" {
++			res.Sender = t.m.Matrix.FormatGhostMXID(networkid.UserID(sender))
++		}
++		part, err := t.m.Bridge.DB.Message.GetFirstPartByID(ctx, in.Receiver, networkid.MessageID(str("message_id")))
++		if err == nil && part != nil && part.Room == in.PortalKey && !part.HasFakeMXID() {
++			res.EventID = part.MXID
++		}
++		out = append(out, res)
++	}
++	return out
++}
++
++func (t *chatTools) listEmojis(w http.ResponseWriter, r *http.Request) {
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	lister, ok := tools.(emojiLister)
++	if !ok {
++		unsupported(w)
++		return
++	}
++	emojis, err := lister.CustomEmojis(r.Context(), portal)
++	if err != nil {
++		t.fail(w, r, err, "Failed to list custom emoji")
++		return
++	}
++	if emojis == nil {
++		emojis = []map[string]any{}
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, map[string]any{"emojis": emojis})
++}
++
++// maxEmojiURIs caps one request for emoji images: each may be a download.
++const maxEmojiURIs = 60
++
++func (t *chatTools) resolveEmojis(w http.ResponseWriter, r *http.Request) {
++	var req struct {
++		IDs []string `json:"ids"`
++	}
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) > maxEmojiURIs {
++		mautrix.MBadJSON.WithMessage("Invalid request body").Write(w)
++		return
++	}
++	portal, tools := t.chat(w, r, id.RoomID(r.PathValue("roomID")))
++	if portal == nil {
++		return
++	}
++	lister, ok := tools.(emojiLister)
++	if !ok {
++		unsupported(w)
++		return
++	}
++	uris, err := lister.CustomEmojiURIs(r.Context(), req.IDs)
++	if err != nil {
++		t.fail(w, r, err, "Failed to get custom emoji images")
++		return
++	}
++	exhttp.WriteJSONResponse(w, http.StatusOK, map[string]any{"uris": uris})
++}
+diff --git a/cmd/mautrix-discord/main.go b/cmd/mautrix-discord/main.go
+index 25e7a6a..ad6e86b 100644
+--- a/cmd/mautrix-discord/main.go
++++ b/cmd/mautrix-discord/main.go
+@@ -17,6 +17,7 @@
+ package main
+ 
+ import (
++	"maunium.net/go/mautrix/bridgev2"
+ 	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
+ 
+ 	"go.mau.fi/mautrix-discord/pkg/connector"
+@@ -56,6 +57,7 @@ func main() {
+ 	// OnceMsg: forget many chats in one request (deleteportals.go).
+ 	m.PostStart = func() {
+ 		registerDeletePortals(&m)
++		registerChatTools(&m, func(client bridgev2.NetworkAPI) any { return client })
+ 	}
+ 	m.InitVersion(Tag, Commit, BuildTime)
+ 	m.Run()
+diff --git a/pkg/connector/chatinfo.go b/pkg/connector/chatinfo.go
+index a09a86b..b905660 100644
+--- a/pkg/connector/chatinfo.go
++++ b/pkg/connector/chatinfo.go
+@@ -222,7 +222,7 @@ func (d *DiscordClient) getChannelChatInfo(ctx context.Context, ch *discordgo.Ch
+ 		memberList = bridgev2.ChatMemberList{
+ 			IsFull: false,
+ 			MemberMap: map[networkid.UserID]bridgev2.ChatMember{
+-				selfEventSender.Sender: {EventSender: selfEventSender},
++				selfEventSender.Sender: {EventSender: selfEventSender, PowerLevel: ptr.Ptr(d.selfPowerLevel(ch))},
+ 			},
+ 		}
+ 	}
+diff --git a/pkg/connector/chattools.go b/pkg/connector/chattools.go
+new file mode 100644
+index 0000000..0939622
+--- /dev/null
++++ b/pkg/connector/chattools.go
+@@ -0,0 +1,264 @@
++// mautrix-discord - A Matrix-Discord puppeting bridge.
++// Copyright (C) 2026 OnceMsg
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package connector
++
++import (
++	"cmp"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/url"
++	"slices"
++	"time"
++
++	"github.com/bwmarrin/discordgo"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-discord/pkg/discordid"
++)
++
++// The chat tools OnceMsg's provisioning endpoints look for (pins, presence,
++// search on Discord's servers, custom emoji to react with).
++
++func (d *DiscordClient) guildOf(portal *bridgev2.Portal) string {
++	if meta, ok := portal.Metadata.(*discordid.PortalMetadata); ok {
++		return meta.GuildID
++	}
++	return ""
++}
++
++func (d *DiscordClient) PinMessage(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID, pinned bool) error {
++	if !d.IsLoggedIn() {
++		return bridgev2.ErrNotLoggedIn
++	}
++	parentChannelID := discordid.ParseChannelPortalID(portal.ID)
++	channelID := parentChannelID
++	threadChannelID := ""
++	target, err := d.connector.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, messageID)
++	if err != nil {
++		return fmt.Errorf("failed to get message: %w", err)
++	}
++	if rootID := d.targetThreadRootID(ctx, parentChannelID, target); rootID != "" {
++		thread, err := d.getThreadByRootMessageID(ctx, rootID)
++		if err != nil {
++			return err
++		} else if thread != nil {
++			threadChannelID = thread.ThreadChannelID
++			channelID = threadChannelID
++		}
++	}
++	referer := makeDiscordReferer(d.guildOf(portal), parentChannelID, threadChannelID)
++	if pinned {
++		err = d.Session.ChannelMessagePin(channelID, discordid.ParseMessageID(messageID), referer)
++	} else {
++		err = d.Session.ChannelMessageUnpin(channelID, discordid.ParseMessageID(messageID), referer)
++	}
++	return d.tryWrappingError(ctx, err)
++}
++
++func (d *DiscordClient) PinnedMessages(ctx context.Context, portal *bridgev2.Portal) ([]networkid.MessageID, error) {
++	if !d.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	channelID := discordid.ParseChannelPortalID(portal.ID)
++	pins, err := d.Session.ChannelMessagesPinned(channelID, nil, 50, makeDiscordReferer(d.guildOf(portal), channelID, ""))
++	if err != nil {
++		return nil, d.tryWrappingError(ctx, err)
++	}
++	out := make([]networkid.MessageID, 0, len(pins.Items))
++	for _, pin := range pins.Items {
++		if pin.Message != nil {
++			out = append(out, discordid.MakeMessageID(pin.Message.ID))
++		}
++	}
++	return out, nil
++}
++
++// selfPowerLevel lets those who may delete other people's messages in a channel
++// do it from Matrix too: at 50, the level a room asks for to redact.
++func (d *DiscordClient) selfPowerLevel(ch *discordgo.Channel) int {
++	if d.Session == nil || d.Session.State.User == nil {
++		return 0
++	}
++	perms, err := d.Session.State.UserChannelPermissions(d.Session.State.User.ID, ch.ID)
++	if err == nil && perms&discordgo.PermissionManageMessages != 0 {
++		return 50
++	}
++	return 0
++}
++
++// rememberPresence keeps the status of friends and people in DMs, whose
++// updates come without a server. Servers' updates are left alone: there are
++// far too many.
++func (d *DiscordClient) rememberPresence(evt *discordgo.PresenceUpdate) {
++	if evt.GuildID == "" && evt.User != nil && evt.Status != "" {
++		d.presences.Set(evt.User.ID, evt.Status)
++	}
++}
++
++// UserPresence tells what Discord has said about someone since connecting. It
++// says nothing about people whose status hasn't changed, nor when they left.
++func (d *DiscordClient) UserPresence(_ context.Context, userID networkid.UserID) (string, time.Time, error) {
++	if !d.IsLoggedIn() {
++		return "", time.Time{}, bridgev2.ErrNotLoggedIn
++	}
++	status, _ := d.presences.Get(discordid.ParseUserID(userID))
++	return presenceState(status), time.Time{}, nil
++}
++
++func presenceState(status discordgo.Status) string {
++	switch status {
++	case discordgo.StatusOnline, discordgo.StatusDoNotDisturb:
++		return "online"
++	case discordgo.StatusIdle:
++		return "away"
++	case discordgo.StatusOffline, discordgo.StatusInvisible:
++		return "offline"
++	}
++	return ""
++}
++
++type searchResponse struct {
++	// Each hit with the messages around it; the hit itself is marked.
++	Messages [][]struct {
++		discordgo.Message
++		Hit bool `json:"hit"`
++	} `json:"messages"`
++	// Set (with 202 Accepted) while Discord is still indexing the server.
++	RetryAfter float64 `json:"retry_after"`
++}
++
++func searchURL(guildID, channelID, query string) string {
++	v := url.Values{"content": {query}, "include_nsfw": {"true"}}
++	if guildID == "" {
++		return discordgo.EndpointChannel(channelID) + "/messages/search?" + v.Encode()
++	}
++	v.Set("channel_id", channelID)
++	return discordgo.EndpointGuild(guildID) + "/messages/search?" + v.Encode()
++}
++
++// SearchMessages searches one chat. Discord has no search over every server
++// at once.
++func (d *DiscordClient) SearchMessages(ctx context.Context, portal *bridgev2.Portal, query string, limit int) ([]map[string]any, error) {
++	if !d.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	} else if portal == nil {
++		return nil, nil
++	}
++	guildID := d.guildOf(portal)
++	channelID := discordid.ParseChannelPortalID(portal.ID)
++	bucket := discordgo.EndpointChannel(channelID) + "/messages/search"
++	body, err := d.Session.RequestWithBucketID("GET", searchURL(guildID, channelID, query), nil, bucket, makeDiscordReferer(guildID, channelID, ""))
++	if err != nil {
++		return nil, d.tryWrappingError(ctx, err)
++	}
++	var resp searchResponse
++	if err = json.Unmarshal(body, &resp); err != nil {
++		return nil, fmt.Errorf("failed to parse search results: %w", err)
++	} else if resp.Messages == nil && resp.RetryAfter > 0 {
++		return nil, errors.New("Discord is still indexing this server, try again in a moment")
++	}
++	out := []map[string]any{}
++	for _, group := range resp.Messages {
++		for _, msg := range group {
++			if !msg.Hit || msg.Author == nil || len(out) >= limit {
++				continue
++			}
++			out = append(out, map[string]any{
++				"message_id":  string(discordid.MakeMessageID(msg.ID)),
++				"sender_id":   string(discordid.MakeUserID(msg.Author.ID)),
++				"sender_name": cmp.Or(msg.Author.GlobalName, msg.Author.Username),
++				"text":        msg.Content,
++				"ts":          msg.Timestamp.UnixMilli(),
++			})
++		}
++	}
++	return out, nil
++}
++
++// usableEmojis are the ones the account may react with in a chat: a server's
++// own still ones for everybody; with Nitro every server's, and animated ones.
++func usableEmojis(guilds []*discordgo.Guild, here string, nitro bool) []map[string]any {
++	guilds = slices.Clone(guilds)
++	// This server's own first.
++	slices.SortStableFunc(guilds, func(a, b *discordgo.Guild) int {
++		return cmp.Compare(boolInt(b.ID == here), boolInt(a.ID == here))
++	})
++	var out []map[string]any
++	for _, guild := range guilds {
++		if guild.ID != here && !nitro {
++			continue
++		}
++		for _, e := range guild.Emojis {
++			if !e.Available || (e.Animated && !nitro) || len(e.Roles) > 0 {
++				continue
++			}
++			out = append(out, map[string]any{"id": e.ID, "name": e.Name, "pack": guild.Name})
++		}
++	}
++	return out
++}
++
++func boolInt(b bool) int {
++	if b {
++		return 1
++	}
++	return 0
++}
++
++func (d *DiscordClient) allGuilds() []*discordgo.Guild {
++	state := d.Session.State
++	state.RLock()
++	defer state.RUnlock()
++	return slices.Clone(state.Guilds)
++}
++
++func (d *DiscordClient) hasNitro() bool {
++	state := d.Session.State
++	state.RLock()
++	defer state.RUnlock()
++	return state.User != nil && state.User.PremiumType != discordgo.UserPremiumTypeNone
++}
++
++func (d *DiscordClient) CustomEmojis(_ context.Context, portal *bridgev2.Portal) ([]map[string]any, error) {
++	if !d.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	return usableEmojis(d.allGuilds(), d.guildOf(portal), d.hasNitro()), nil
++}
++
++func (d *DiscordClient) CustomEmojiURIs(ctx context.Context, emojiIDs []string) (map[string]string, error) {
++	if !d.IsLoggedIn() {
++		return nil, bridgev2.ErrNotLoggedIn
++	}
++	out := make(map[string]string, len(emojiIDs))
++	for _, guild := range d.allGuilds() {
++		for _, e := range guild.Emojis {
++			if !slices.Contains(emojiIDs, e.ID) {
++				continue
++			}
++			uri, err := d.connector.GetCustomEmojiMXC(ctx, e.ID, e.Name, e.Animated)
++			if err != nil {
++				return nil, err
++			}
++			out[e.ID] = string(uri)
++		}
++	}
++	return out, nil
++}
+diff --git a/pkg/connector/chattools_test.go b/pkg/connector/chattools_test.go
+new file mode 100644
+index 0000000..fda57f1
+--- /dev/null
++++ b/pkg/connector/chattools_test.go
+@@ -0,0 +1,42 @@
++package connector
++
++import (
++	"testing"
++
++	"github.com/bwmarrin/discordgo"
++)
++
++func TestUsableEmojis(t *testing.T) {
++	guilds := []*discordgo.Guild{
++		{ID: "1", Name: "One", Emojis: []*discordgo.Emoji{{ID: "a", Name: "a", Available: true}}},
++		{ID: "2", Name: "Two", Emojis: []*discordgo.Emoji{
++			{ID: "b", Name: "b", Available: true},
++			{ID: "c", Name: "c", Available: true, Animated: true},
++			{ID: "d", Name: "d"},
++			{ID: "e", Name: "e", Available: true, Roles: []string{"9"}},
++		}},
++	}
++	check := func(here string, nitro bool, want string) {
++		t.Helper()
++		got := ""
++		for _, e := range usableEmojis(guilds, here, nitro) {
++			got += e["id"].(string)
++		}
++		if got != want {
++			t.Errorf("in %q, nitro %v: got %q, want %q", here, nitro, got, want)
++		}
++	}
++	check("2", false, "b")
++	check("2", true, "bca")
++	check("", false, "")
++	check("", true, "abc")
++}
++
++func TestSearchURL(t *testing.T) {
++	if got, want := searchURL("", "5", "xin chào"), discordgo.EndpointChannel("5")+"/messages/search?content=xin+ch%C3%A0o&include_nsfw=true"; got != want {
++		t.Errorf("got %s, want %s", got, want)
++	}
++	if got, want := searchURL("7", "5", "a"), discordgo.EndpointGuild("7")+"/messages/search?channel_id=5&content=a&include_nsfw=true"; got != want {
++		t.Errorf("got %s, want %s", got, want)
++	}
++}
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 896dad1..24af85a 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -35,6 +35,7 @@ import (
+ 	"github.com/coder/websocket"
+ 	"github.com/rs/zerolog"
+ 	"go.mau.fi/util/exmaps"
++	"go.mau.fi/util/exsync"
+ 	"maunium.net/go/mautrix/bridgev2"
+ 	"maunium.net/go/mautrix/bridgev2/networkid"
+ 	"maunium.net/go/mautrix/bridgev2/simplevent"
+@@ -58,6 +59,9 @@ type DiscordClient struct {
+ 	// received during reconnections (where resumption is not possible).
+ 	seenReady atomic.Bool
+ 
++	// The last known status of friends and people in DMs (chattools.go).
++	presences *exsync.Map[string, discordgo.Status]
++
+ 	markedOpened     map[string]time.Time
+ 	markedOpenedLock sync.Mutex
+ 
+@@ -109,6 +113,7 @@ func (d *DiscordConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Us
+ 	}
+ 
+ 	cl := DiscordClient{
++		presences: exsync.NewMap[string, discordgo.Status](),
+ 		connector: d,
+ 		UserLogin: login,
+ 		Session:   session,
+diff --git a/pkg/connector/handlediscord.go b/pkg/connector/handlediscord.go
+index 5d69a46..e2a1c62 100644
+--- a/pkg/connector/handlediscord.go
++++ b/pkg/connector/handlediscord.go
+@@ -833,6 +833,8 @@ func (d *DiscordClient) handlePresenceUpdate(ctx context.Context, evt *discordgo
+ 		return
+ 	}
+ 
++	d.rememberPresence(evt)
++
+ 	// We only care about profile updates, so bail if it's just the
+ 	// status/activity that changed.
+ 	if user.Username == "" && user.GlobalName == "" && user.Discriminator == "" && user.Avatar == "" &&

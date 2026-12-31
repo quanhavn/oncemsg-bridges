@@ -1,0 +1,1043 @@
+Messenger sign-in: be one, current phone, and notice when Facebook ends the session.
+
+Backports from mautrix/meta main onto v0.2611.0:
+- one stored app installation per user instead of a new phone at every
+  attempt: 7af758e (#600), 7a522c1 (#601). Adds upstream's schema 19 as is.
+- current Messenger apps: 4816cc6 (#606), 9f9e5d2 (#605), fcd011b (#827),
+  and what their sign-in pages need: a426cd3, 10bd886, 3f333b0, 6dbec46,
+  b4f2802, 45bf9c7, f7eb858, and the new wrong-password text of 2cde10d.
+- a session ended during the PIN step ends the sign-in instead of timing out
+  after 60 s: 0366ff3 (#655), 961b201 (#654); one full reconnect after an
+  unauthorized close: d8ec204 (#565).
+
+Drop this patch when mautrix-meta moves to v0.2612.0, which has all of it
+except fcd011b.
+
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index f689522..891d9db 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -411,7 +411,12 @@ func (m *MetaClient) connectWithTable(ctx context.Context, initialTable *table.L
+ 
+ 	m.initialTable.Store(initialTable)
+ 
+-	err = m.Client.Connect(ctx)
++	cli := m.Client
++	if cli == nil {
++		zerolog.Ctx(ctx).Warn().Msg("Client was disconnected before connecting with initial table")
++		return
++	}
++	err = cli.Connect(ctx)
+ 	if err != nil {
+ 		zerolog.Ctx(ctx).Err(err).Msg("Failed to connect")
+ 		m.UserLogin.BridgeState.Send(status.BridgeState{
+@@ -420,6 +425,11 @@ func (m *MetaClient) connectWithTable(ctx context.Context, initialTable *table.L
+ 		})
+ 		return
+ 	}
++	if m.Client != cli {
++		zerolog.Ctx(ctx).Warn().Msg("Client was disconnected while connecting with initial table")
++		cli.Disconnect()
++		return
++	}
+ 
+ 	go m.periodicReconnect()
+ }
+diff --git a/pkg/connector/handlemeta.go b/pkg/connector/handlemeta.go
+index 1e98d2b..b9d4c0d 100644
+--- a/pkg/connector/handlemeta.go
++++ b/pkg/connector/handlemeta.go
+@@ -132,8 +132,12 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
+ 			m.sendBridgeState(m.metaState)
+ 		}
+ 	case *messagix.PermanentErrorEvent:
+-		// TODO do full reconnect in some cases?
+ 		if websocket.CloseStatus(evt.Err) == dgw.CloseStatusUnauthorized {
++			if m.canReconnect() {
++				log.Debug().Err(evt.Err).Msg("Doing full reconnect after socket was closed as unauthorized")
++				go m.FullReconnect()
++				return
++			}
+ 			m.permanentErrored.Store(true)
+ 			m.metaState = status.BridgeState{
+ 				StateEvent: status.StateBadCredentials,
+diff --git a/pkg/connector/login.go b/pkg/connector/login.go
+index 21fc735..9e71dbf 100644
+--- a/pkg/connector/login.go
++++ b/pkg/connector/login.go
+@@ -7,6 +7,7 @@ import (
+ 	"maps"
+ 	"net/http"
+ 	"slices"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/google/uuid"
+@@ -279,6 +280,7 @@ func (m *MetaCookieLogin) SubmitCookies(ctx context.Context, strCookies map[stri
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	m.historyRelogin = slices.Contains(m.User.GetUserLoginIDs(), metaid.MakeUserLoginID(c.GetUserID()))
+ 	step, err := loginWithCookies(ctx, log, client, m.User, m.Main, c, nil)
+ 	if err != nil {
+ 		return nil, err
+@@ -294,18 +296,78 @@ type MetaNativeLogin struct {
+ 	Main *MetaConnector
+ 
+ 	SavedClient *messagix.Client
++	loginDevice types.MessengerLoginDevice
+ }
+ 
+ func (m *MetaNativeLogin) Cancel() {}
+ 
++func (m *MetaNativeLogin) loginDeviceAppID() string {
++	if m.Mode == types.MessengerLiteAndroid {
++		return useragent.MessengerLiteAndroidAppID
++	}
++	return useragent.MessengerLiteIOSAppID
++}
++
++func (m *MetaNativeLogin) loadLoginDevice(ctx context.Context, override *bridgev2.UserLogin) (*types.MessengerLoginDevice, error) {
++	if m.Main.DB == nil {
++		return nil, nil
++	}
++	appID := m.loginDeviceAppID()
++	device, err := m.Main.DB.GetMessengerLoginDevice(ctx, m.User.MXID, appID)
++	if err != nil || device != nil {
++		return device, err
++	}
++	logins := m.User.GetUserLogins()
++	slices.SortFunc(logins, func(a, b *bridgev2.UserLogin) int {
++		return strings.Compare(string(a.ID), string(b.ID))
++	})
++	if override != nil {
++		logins = append([]*bridgev2.UserLogin{override}, logins...)
++	}
++	for _, login := range logins {
++		session := login.Metadata.(*metaid.UserLoginMetadata).NativeSession
++		if session == nil || session.AppID != appID || session.DeviceID == uuid.Nil || session.FamilyDeviceID == uuid.Nil {
++			continue
++		}
++		device = &types.MessengerLoginDevice{
++			DeviceID:       session.DeviceID,
++			FamilyDeviceID: session.FamilyDeviceID,
++			MachineID:      session.MachineID,
++		}
++		if err = m.Main.DB.PutMessengerLoginDevice(ctx, m.User.MXID, appID, *device); err != nil {
++			zerolog.Ctx(ctx).Err(err).Msg("Failed to save Messenger login device")
++		}
++		return device, nil
++	}
++	return nil, nil
++}
++
++func (m *MetaNativeLogin) saveLoginDevice(ctx context.Context) {
++	device := m.SavedClient.MessengerLite.GetLoginDevice()
++	if m.Main.DB == nil || device.DeviceID == uuid.Nil || device == m.loginDevice {
++		return
++	}
++	err := m.Main.DB.PutMessengerLoginDevice(ctx, m.User.MXID, m.loginDeviceAppID(), device)
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to save Messenger login device")
++		return
++	}
++	m.loginDevice = device
++}
++
+ func (m *MetaNativeLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
+ 	return m.StartWithParams(ctx, bridgev2.LoginStartParams{})
+ }
+ 
+ func (m *MetaNativeLogin) StartWithParams(ctx context.Context, params bridgev2.LoginStartParams) (*bridgev2.LoginStep, error) {
+ 	log := zerolog.Ctx(ctx).With().Str("component", "messagix").Logger()
++	device, err := m.loadLoginDevice(ctx, params.Override)
++	if err != nil {
++		return nil, fmt.Errorf("failed to load Messenger login device: %w", err)
++	}
+ 	log.Debug().
+ 		Bool("client_http", params.HTTP != nil).
++		Bool("known_device", device != nil).
+ 		Msg("Starting Messenger Lite login flow")
+ 
+ 	fakeCookies := &cookies.Cookies{
+@@ -319,6 +381,10 @@ func (m *MetaNativeLogin) StartWithParams(ctx context.Context, params bridgev2.L
+ 		client.GetHTTP().GetNewProxy = nil
+ 		client.GetHTTP().SetTransportOverride(params.HTTP)
+ 	}
++	if device != nil {
++		client.MessengerLite.SetLoginDevice(device)
++		m.loginDevice = *device
++	}
+ 	m.SavedClient = client
+ 
+ 	return m.proceed(ctx, nil)
+@@ -353,6 +419,7 @@ func (m *MetaNativeLogin) proceed(ctx context.Context, userInput map[string]stri
+ 	log := zerolog.Ctx(ctx).With().Str("component", "messagix").Logger()
+ 
+ 	step, newCookies, err := m.SavedClient.MessengerLite.DoLoginSteps(ctx, userInput)
++	m.saveLoginDevice(ctx)
+ 	if err != nil {
+ 		log.Error().Err(err).Msg("Login steps returned error")
+ 		if errors.As(err, &bloks.CheckpointError{}) {
+@@ -378,6 +445,7 @@ func (m *MetaNativeLogin) proceed(ctx context.Context, userInput map[string]stri
+ 
+ 	newClient.GetCookies().UpdateValues(newCookies.GetAll())
+ 
++	m.historyRelogin = slices.Contains(m.User.GetUserLoginIDs(), metaid.MakeUserLoginID(newCookies.GetUserID()))
+ 	step, err = loginWithCookies(ctx, log, newClient, m.User, m.Main, newCookies, m.SavedClient.MessengerLite.GetNativeSession())
+ 	if err != nil {
+ 		return nil, err
+diff --git a/pkg/connector/login_history.go b/pkg/connector/login_history.go
+index 1a3e3c3..7e5d334 100644
+--- a/pkg/connector/login_history.go
++++ b/pkg/connector/login_history.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/status"
+ 
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/loginerrors"
+@@ -20,6 +21,7 @@ type MessengerHistoryLogin struct {
+ 	historyComplete *bridgev2.LoginStep
+ 	historyBackup   *securehistory.Backup
+ 	historyRestored bool
++	historyRelogin  bool
+ }
+ 
+ var historyPINPattern = regexp.MustCompile(`^[0-9]{6}$`)
+@@ -61,6 +63,7 @@ func (m *MessengerHistoryLogin) startHistory(ctx context.Context, complete *brid
+ 	} else if err != nil {
+ 		client.UserLogin.Log.Warn().Err(err).Msg("Failed to check Messenger encrypted history")
+ 		if errors.Is(err, types.ErrPleaseLogIn) || errors.Is(err, httpclient.ErrTokenInvalidated) {
++			m.abortLogin(ctx, client)
+ 			return nil, loginerrors.TokenInvalidated
+ 		}
+ 		return historyPINStep("Couldn't check your saved history. Enter your PIN to try again, or leave it empty to continue."), nil
+@@ -84,6 +87,7 @@ func (m *MessengerHistoryLogin) SubmitUserInput(ctx context.Context, input map[s
+ 	if err := m.restoreHistory(ctx, client, pin); err != nil {
+ 		client.UserLogin.Log.Warn().Err(err).Msg("Failed to restore Messenger encrypted history")
+ 		if errors.Is(err, types.ErrPleaseLogIn) || errors.Is(err, httpclient.ErrTokenInvalidated) {
++			m.abortLogin(ctx, client)
+ 			return nil, loginerrors.TokenInvalidated
+ 		}
+ 		message := "Couldn't restore encrypted history. You can leave the PIN empty to finish signing in."
+@@ -101,6 +105,24 @@ func (m *MessengerHistoryLogin) SubmitUserInput(ctx context.Context, input map[s
+ 	return m.finishHistory(ctx)
+ }
+ 
++func (m *MessengerHistoryLogin) abortLogin(ctx context.Context, client *MetaClient) {
++	state := status.BridgeState{
++		StateEvent: status.StateBadCredentials,
++		Error:      MetaCookieRemoved,
++	}
++	if !m.historyRelogin {
++		client.UserLogin.Delete(ctx, state, bridgev2.DeleteOpts{})
++		return
++	}
++	client.Disconnect()
++	client.Client = nil
++	client.LoginMeta.Cookies = nil
++	client.UserLogin.BridgeState.Send(state)
++	if err := client.UserLogin.Save(ctx); err != nil {
++		client.UserLogin.Log.Err(err).Msg("Failed to save user login after clearing cookies")
++	}
++}
++
+ func (m *MessengerHistoryLogin) finishHistory(ctx context.Context) (*bridgev2.LoginStep, error) {
+ 	client := m.historyComplete.CompleteParams.UserLogin.Client.(*MetaClient)
+ 	if client.canBackfillEncrypted() {
+@@ -129,7 +151,7 @@ func (m *MessengerHistoryLogin) restoreHistory(ctx context.Context, client *Meta
+ 		}
+ 		return nil
+ 	}
+-	if err := client.e2eeConnectWaiter.WaitTimeoutCtx(ctx, ConnectWaitTimeout); err != nil {
++	if err := waitForHistoryE2EE(ctx, client); err != nil {
+ 		return err
+ 	}
+ 	history := client.Client.GetSecureHistoryClient()
+@@ -186,3 +208,28 @@ func (m *MessengerHistoryLogin) restoreHistory(ctx context.Context, client *Meta
+ 	client.backfillLock.Unlock()
+ 	return err
+ }
++
++func waitForHistoryE2EE(ctx context.Context, client *MetaClient) error {
++	deadline := time.Now().Add(ConnectWaitTimeout)
++	for {
++		if !client.IsLoggedIn() {
++			return fmt.Errorf("%w: logged out while waiting for encrypted messaging", httpclient.ErrTokenInvalidated)
++		}
++		wait := min(time.Until(deadline), time.Second)
++		if wait <= 0 {
++			return errors.New("timed out waiting for encrypted messaging to connect")
++		}
++		err := client.e2eeConnectWaiter.WaitTimeoutCtx(ctx, wait)
++		if err == nil && client.Client != nil {
++			return nil
++		} else if err == nil {
++			select {
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-time.After(wait):
++			}
++		} else if ctx.Err() != nil {
++			return err
++		}
++	}
++}
+diff --git a/pkg/igconnector/client.go b/pkg/igconnector/client.go
+index f8820e6..792919e 100644
+--- a/pkg/igconnector/client.go
++++ b/pkg/igconnector/client.go
+@@ -68,6 +68,7 @@ type IGClient struct {
+ 	webPushCandidates     *exsync.Set[networkid.PortalID]
+ 	stopPeriodicReconnect atomic.Pointer[context.CancelFunc]
+ 	accountStateRechecks  atomic.Int32
++	lastFullReconnect     time.Time
+ }
+ 
+ func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
+@@ -512,4 +513,9 @@ func (ic *IGClient) FullReconnect(seqIDOnly, reconnectionStateOnly bool) {
+ 		zerolog.Ctx(ctx).Err(err).Msg("Failed to delete reconnection state")
+ 	}
+ 	ic.Connect(ctx)
++	ic.lastFullReconnect = time.Now()
++}
++
++func (ic *IGClient) canReconnect() bool {
++	return time.Since(ic.lastFullReconnect) > time.Duration(ic.Main.Config.MinFullReconnectIntervalSeconds)*time.Second && ic.LoginMeta.Cookies != nil
+ }
+diff --git a/pkg/igconnector/handlemeta.go b/pkg/igconnector/handlemeta.go
+index dbcf9cd..e5da512 100644
+--- a/pkg/igconnector/handlemeta.go
++++ b/pkg/igconnector/handlemeta.go
+@@ -124,8 +124,11 @@ func (ic *IGClient) handleIGEvent(ctx context.Context, rawEvt slidetypes.ClientE
+ 		stateEvt := status.StateTransientDisconnect
+ 		errCode := DGWConnectionError
+ 		var retErr error
+-		if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
+-			// TODO do full reconnect instead of this?
++		if dgw.IsUnauthorized(evt.Error) && ic.canReconnect() {
++			ic.UserLogin.Log.Debug().Err(evt.Error).Msg("Doing full reconnect after connection was unauthorized")
++			retErr = fmt.Errorf("connection unauthorized; doing full reconnect")
++			go ic.FullReconnect(false, true)
++		} else if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
+ 			stateEvt = status.StateBadCredentials
+ 			errCode = DGWConnectionUnauthorized
+ 			if errors.Is(evt.Error, instameow.ErrUserIDMissing) {
+diff --git a/pkg/igconnector/login.go b/pkg/igconnector/login.go
+index 032c80a..0c27528 100644
+--- a/pkg/igconnector/login.go
++++ b/pkg/igconnector/login.go
+@@ -7,6 +7,7 @@ import (
+ 	"maps"
+ 	"net/http"
+ 	"slices"
++	"time"
+ 
+ 	"github.com/rs/zerolog"
+ 	"maunium.net/go/mautrix/bridgev2"
+@@ -219,6 +220,7 @@ func loginWithCookies(
+ 	// Override the client because LoadMessagesPage saves some state and we don't want to call it again
+ 	client.SetLogger(ul.Log.With().Str("component", "instameow").Logger())
+ 	client.SetEventHandler(igClient.handleIGEvent)
++	igClient.lastFullReconnect = time.Time{}
+ 	igClient.Client = client
+ 
+ 	dumpedState, err := client.DumpState()
+diff --git a/pkg/messagix/bloks/bloks.go b/pkg/messagix/bloks/bloks.go
+index 976584a..00c2f7e 100644
+--- a/pkg/messagix/bloks/bloks.go
++++ b/pkg/messagix/bloks/bloks.go
+@@ -4,19 +4,29 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"reflect"
++	"strings"
++
++	"github.com/google/uuid"
+ 
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+ )
+ 
+-// Messenger iOS 571.0.0.18.106 of 2026-07-22
+-const BloksVersionIOS = "e74cbfe42b6152a793f3ee3d81eeba4c48b5c4477b54d05ab8d8bce991f1319d"
++// Messenger iOS 586.0.0.32.108
++const BloksVersionIOS = "a69ac729dd977640534a01bb673d0939aebf53a4edb26ae3f1c13d333c6ae509"
+ 
+-// Messenger Android 584.1.0.61.98
+-const BloksVersionAndroid = "d74221353bbda70cea538a0a70883f4024469172593df5e77725adc162af5e6f"
++// Messenger Android 587.0.0.54.96
++const BloksVersionAndroid = "0988a0bca6bd75558029bf6c02c26ab1a3b2a8532d9a4a7c46e68e1361949153"
+ 
+ // Instagram Android 454.0.0.54.77
+ const BloksVersionInstagramAndroid = "8e8a63073c08f2c7e6701e497d777db5d8d7ad32a5788ce6b1094f20cad0c9f1"
+ 
++func FormatDeviceID(p types.Platform, id uuid.UUID) string {
++	if p == types.MessengerLiteAndroid {
++		return id.String()
++	}
++	return strings.ToUpper(id.String())
++}
++
+ func GetBloksVersion(p types.Platform) (string, error) {
+ 	switch p {
+ 	case types.MessengerLiteIOS:
+diff --git a/pkg/messagix/bloks/cmd/main.go b/pkg/messagix/bloks/cmd/main.go
+index fb9aee4..29be930 100644
+--- a/pkg/messagix/bloks/cmd/main.go
++++ b/pkg/messagix/bloks/cmd/main.go
+@@ -52,7 +52,7 @@ var cancelPasskey = flag.Bool("cancel-passkey", false, "Tap the 'try another way
+ var isAndroid = flag.Bool("android", false, "Use Android instead of iOS")
+ var doPageFromAction = flag.Bool("new-page", false, "Act on new page rendered by action")
+ var exchangeToken = flag.String("exchange-token", "", "Exchange an access token for session cookies (auth/create_session_for_app)")
+-var machineID = flag.String("machine-id", "", "Machine ID to send with -exchange-token")
++var machineID = flag.String("machine-id", "", "Machine ID to send with -exchange-token or -rpc")
+ var sessionEndpoint = flag.String("session-endpoint", "", "Override the create_session_for_app endpoint")
+ var newAppID = flag.String("new-app-id", "", "Request the session for this app instead of our own")
+ var appAuth = flag.Bool("app-auth", false, "Send the first-party app authorization header with -exchange-token")
+@@ -208,7 +208,7 @@ func mainE() error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		mcl.GetHTTP().MakeBloksRequest(ctx, doc, *doRPC, paramsInner, *deviceID, *familyDeviceID)
++		mcl.GetHTTP().MakeBloksRequest(ctx, doc, *doRPC, paramsInner, *deviceID, *familyDeviceID, *machineID)
+ 
+ 		return nil
+ 	}
+@@ -720,7 +720,7 @@ func mainE() error {
+ 			return fmt.Errorf("tapping try another way button: %w", err)
+ 		}
+ 	} else if *doRecaptcha {
+-		webview := bundle.FindDescendantIncludingEmbedded(bloks.FilterByComponent("webview"))
++		webview := bundle.FindDescendantIncludingEmbedded(bloks.FilterByComponent("webview", "iosWebview"))
+ 		fmt.Println(webview)
+ 		fmt.Println("URL:", webview.GetAttribute("url"))
+ 	} else if *doContinue {
+diff --git a/pkg/messagix/bloks/interp.go b/pkg/messagix/bloks/interp.go
+index b24b43c..7888101 100644
+--- a/pkg/messagix/bloks/interp.go
++++ b/pkg/messagix/bloks/interp.go
+@@ -9,6 +9,7 @@ import (
+ 	"maps"
+ 	"reflect"
+ 	"regexp"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -104,7 +105,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
+ 		}
+ 		id := BloksVariableID(item.ID)
+ 		switch item.Type {
+-		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets":
++		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets", "bloks_viewport_dimensions":
+ 			// Check if global var was already set
+ 			if globals[id] != nil {
+ 				break
+@@ -239,7 +240,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
+ 		}
+ 		id := BloksVariableID(item.ID)
+ 		switch item.Type {
+-		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets":
++		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets", "bloks_viewport_dimensions":
+ 			if globals[id] != nil {
+ 				break
+ 			}
+@@ -1208,6 +1209,37 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
+ 			}
+ 		}
+ 		return BloksLiteralOf(results), nil
++	case "bk.action.map.Filter":
++		dict, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[0], "map.filter")
++		if err != nil {
++			return nil, err
++		}
++		callback, err := evalAs[*BloksLambda](ctx, i, &call.Args[1], "map.filter")
++		if err != nil {
++			return nil, err
++		}
++		results := map[string]*BloksScriptLiteral{}
++		for _, key := range slices.Sorted(maps.Keys(dict)) {
++			include, err := i.Evaluate(ctx, &BloksScriptNode{
++				Content: &BloksScriptFuncall{
++					Function: "bk.action.core.Apply",
++					Args: []BloksScriptNode{{
++						Content: BloksLiteralOf(callback),
++					}, {
++						Content: BloksLiteralOf(key),
++					}, {
++						Content: dict[key],
++					}},
++				},
++			})
++			if err != nil {
++				return nil, fmt.Errorf("filter key %s: %w", key, err)
++			}
++			if include.IsTruthy() {
++				results[key] = dict[key]
++			}
++		}
++		return BloksLiteralOf(results), nil
+ 	case "bk.action.map.Keys":
+ 		dict, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[0], "map.keys")
+ 		if err != nil {
+@@ -1803,7 +1835,7 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
+ 				Args:     append([]BloksScriptNode{{Content: callback}}, call.Args[1:]...),
+ 			},
+ 		})
+-	case "bk.action.callback.MakeWithScopeOnly":
++	case "bk.action.callback.Make", "bk.action.callback.MakeWithScopeOnly", "dyw":
+ 		return i.Evaluate(ctx, &call.Args[0])
+ 	case "bk.action.session_store.Get":
+ 		return BloksLiteralOf(i.SessionStore), nil
+@@ -1934,7 +1966,9 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
+ 		"bk.action.text_input.ClearText",
+ 		"bk.action.caa.reg.SaveCachedInfo",
+ 		"bk.action.textinput.SetTextV2",
+-		"bk.action.caa.reg.SaveMachineID":
++		"bk.action.caa.reg.SaveMachineID",
++		"bk.action.caa.reg.ClearWACode",
++		"bk.action.caa.PerformAttestation":
+ 		return BloksNothing, nil
+ 	}
+ 	return nil, fmt.Errorf("unimplemented function %s (%d args)", call.Function, len(call.Args))
+diff --git a/pkg/messagix/bloks/minify.json b/pkg/messagix/bloks/minify.json
+index 6edacd5..f73f5b1 100644
+--- a/pkg/messagix/bloks/minify.json
++++ b/pkg/messagix/bloks/minify.json
+@@ -1707,7 +1707,8 @@
+     "㐟": "action",
+     "㚮": "buttonExtension",
+     "㚱": "accessibilityExtension",
+-    "帍": "webview"
++    "帍": "webview",
++    "捽": "iosWebview"
+   },
+   "properties": {
+     "bk.components.FoaTouchExtension": {
+@@ -1873,6 +1874,10 @@
+     "webview": {
+       "3": "callback",
+       "4": "url"
++    },
++    "iosWebview": {
++      "3": "callback",
++      "8": "url"
+     }
+   }
+ }
+diff --git a/pkg/messagix/bloks/script.go b/pkg/messagix/bloks/script.go
+index 9bb6c4a..690ec13 100644
+--- a/pkg/messagix/bloks/script.go
++++ b/pkg/messagix/bloks/script.go
+@@ -241,14 +241,14 @@ func (lit *BloksScriptLiteral) Parse(code string, start int) (int, error) {
+ 		}
+ 		return idx, fmt.Errorf("unterminated string literal")
+ 	}
+-	if start+4 < len(code) && code[start:start+4] == "null" {
++	if start+4 <= len(code) && code[start:start+4] == "null" {
+ 		return start + 4, nil
+ 	}
+-	if start+4 < len(code) && code[start:start+4] == "true" {
++	if start+4 <= len(code) && code[start:start+4] == "true" {
+ 		lit.BloksScriptLiteralValue = true
+ 		return start + 4, nil
+ 	}
+-	if start+5 < len(code) && code[start:start+5] == "false" {
++	if start+5 <= len(code) && code[start:start+5] == "false" {
+ 		lit.BloksScriptLiteralValue = false
+ 		return start + 5, nil
+ 	}
+diff --git a/pkg/messagix/bloks/selenium.go b/pkg/messagix/bloks/selenium.go
+index 24b0152..765a054 100644
+--- a/pkg/messagix/bloks/selenium.go
++++ b/pkg/messagix/bloks/selenium.go
+@@ -16,6 +16,7 @@ import (
+ 	"image"
+ 	"maps"
+ 	"regexp"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -144,9 +145,9 @@ func (comp *BloksTreeComponent) FindContainingButton() *BloksTreeComponent {
+ 	})
+ }
+ 
+-func FilterByComponent(compid BloksComponentID) func(comp *BloksTreeComponent) bool {
++func FilterByComponent(compids ...BloksComponentID) func(comp *BloksTreeComponent) bool {
+ 	return func(comp *BloksTreeComponent) bool {
+-		return comp.ComponentID == compid
++		return slices.Contains(compids, comp.ComponentID)
+ 	}
+ }
+ 
+@@ -324,6 +325,7 @@ type BrowserConfig struct {
+ 	EncryptPassword  func(context.Context, string) (string, error)
+ 	MakeBloksRequest func(context.Context, *BloksDoc, string, BloksParamsInner, string, string) (*BloksBundle, error)
+ 	FetchAsset       func(ctx context.Context, url string) ([]byte, string, error)
++	AttestationKey   *ecdsa.PrivateKey
+ }
+ 
+ type Browser struct {
+@@ -373,6 +375,12 @@ var instagramLoginSafeDiagnosticPattern = regexp.MustCompile(
+ 	`(?i)(unimplemented function|unexpected new screen|can't handle new screen)\s+([a-z0-9_.-]+)`,
+ )
+ 
++func isInvalidCredentialsError(err error) bool {
++	message := err.Error()
++	return strings.Contains(message, "Invalid username or password") ||
++		strings.Contains(message, "The password you entered is incorrect")
++}
++
+ func instagramLoginSubmissionErrorDiagnostic(err error) (kind, detail string) {
+ 	if err == nil {
+ 		return "none", ""
+@@ -383,7 +391,7 @@ func instagramLoginSubmissionErrorDiagnostic(err error) (kind, detail string) {
+ 	}
+ 	message := err.Error()
+ 	switch {
+-	case strings.Contains(message, "Invalid username or password"):
++	case isInvalidCredentialsError(err):
+ 		return "invalid_credentials", ""
+ 	case strings.Contains(message, "isn’t connected to an account") ||
+ 		strings.Contains(message, "isn't connected to an account"):
+@@ -695,9 +703,13 @@ func NewBrowser(cfg *BrowserConfig) (*Browser, error) {
+ 		Config:  cfg,
+ 		profile: profile,
+ 	}
+-	attestationKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+-	if err != nil {
+-		return nil, fmt.Errorf("generate attestation key: %w", err)
++	attestationKey := cfg.AttestationKey
++	if attestationKey == nil {
++		var err error
++		attestationKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++		if err != nil {
++			return nil, fmt.Errorf("generate attestation key: %w", err)
++		}
+ 	}
+ 	attestationPublicKey, err := x509.MarshalPKIXPublicKey(&attestationKey.PublicKey)
+ 	if err != nil {
+@@ -705,8 +717,8 @@ func NewBrowser(cfg *BrowserConfig) (*Browser, error) {
+ 	}
+ 	attestationKeyHash := sha256.Sum256(attestationPublicKey)
+ 	b.Bridge = &InterpBridge{
+-		DeviceID:       strings.ToUpper(uuid.New().String()),
+-		FamilyDeviceID: strings.ToUpper(uuid.New().String()),
++		DeviceID:       FormatDeviceID(cfg.Platform, uuid.New()),
++		FamilyDeviceID: FormatDeviceID(cfg.Platform, uuid.New()),
+ 		// Note: machine_id is set to an empty string the first time the user ever logs in
+ 		// to any account on a given physical device. After a successful login, the login
+ 		// response payload contains a new machine_id that is stored in shady locations that
+@@ -1394,7 +1406,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string)
+ 			b.profile.logCredentialSubmissionError(log, err, errorKind, safeDetail)
+ 			if b.profile.isCheckpointRejection(err) {
+ 				b.LastError = b.profile.loginRejected
+-			} else if strings.Contains(err.Error(), "Invalid username or password") {
++			} else if isInvalidCredentialsError(err) {
+ 				b.LastError = "Invalid username or password"
+ 			} else if strings.Contains(err.Error(), "isn’t connected to an account") || strings.Contains(err.Error(), "isn't connected to an account") {
+ 				// Note matching both unicode + ASCII apostrophe - unicode appears to be what Meta uses
+@@ -1554,7 +1566,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string)
+ 			FindContainingButton().
+ 			TapButton(ctx, b.CurrentPage.Interpreter)
+ 		if err != nil {
+-			if strings.Contains(err.Error(), "Invalid username or password") {
++			if isInvalidCredentialsError(err) {
+ 				b.LastError = "The password you entered is incorrect"
+ 			} else {
+ 				return nil, fmt.Errorf("tapping password form log in button: %w", err)
+@@ -1859,7 +1871,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string)
+ 			// happens even if you gave the correct password. If you actually gave a
+ 			// wrong password, it would have errored out at the password step, if we get
+ 			// the same error here, it means the Zuck says no.
+-			if strings.Contains(err.Error(), "Invalid username or password") {
++			if isInvalidCredentialsError(err) {
+ 				return nil, b.uninformativeLoginError("captcha submit invalid username/password")
+ 			}
+ 			// Another kind of lie that we can get from Facebook.
+@@ -1870,7 +1882,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string)
+ 		}
+ 
+ 	case StateReCaptchaPage:
+-		webview := b.CurrentPage.FindDescendantIncludingEmbedded(FilterByComponent("webview"))
++		webview := b.CurrentPage.FindDescendantIncludingEmbedded(FilterByComponent("webview", "iosWebview"))
+ 		if webview == nil {
+ 			return nil, fmt.Errorf("can't find reCAPTCHA webview")
+ 		}
+@@ -2237,7 +2249,7 @@ func (b *Browser) DoLoginStep(ctx context.Context, userInput map[string]string)
+ 				//
+ 				// Warning: I haven't tested the "return to previous screen" logic.
+ 				log.Debug().Err(err).Msg("Got error from no-op captcha on_mount script")
+-				if strings.Contains(err.Error(), "Invalid username or password") && b.PreviousState == StateEmailPasswordPage {
++				if isInvalidCredentialsError(err) && b.PreviousState == StateEmailPasswordPage {
+ 					log.Debug().Str("cur_state", string(b.State)).Str("prev_state", string(b.PreviousState)).Msg("Returning to previous Bloks screen")
+ 					b.State = StateEmailPasswordPage
+ 					b.CurrentPage = b.PreviousPage
+diff --git a/pkg/messagix/bloks/tree.go b/pkg/messagix/bloks/tree.go
+index 715a657..d814e3d 100644
+--- a/pkg/messagix/bloks/tree.go
++++ b/pkg/messagix/bloks/tree.go
+@@ -270,12 +270,17 @@ func (btn *BloksTreeNode) UnmarshalJSON(data []byte) error {
+ 	}
+ 	if str, ok := literal.BloksJavaScriptValue.(string); ok && (strings.HasPrefix(str, "\t") || strings.HasPrefix(str, "(")) {
+ 		script := BloksTreeScript{}
+-		err := script.Parse(str)
+-		if err != nil {
+-			return fmt.Errorf("script: %w", err)
++		end, err := script.AST.ParseAny(str, 0)
++		if strings.HasPrefix(str, "\t") {
++			if err != nil {
++				return fmt.Errorf("script: %w", err)
++			}
++			btn.BloksTreeNodeContent = &script
++			return nil
++		} else if err == nil && strings.TrimSpace(str[end:]) == "" {
++			btn.BloksTreeNodeContent = &script
++			return nil
+ 		}
+-		btn.BloksTreeNodeContent = &script
+-		return nil
+ 	}
+ 	if arr, ok := literal.BloksJavaScriptValue.([]any); ok {
+ 		set := BloksTreeScriptSet{
+diff --git a/pkg/messagix/httpclient/graphql.go b/pkg/messagix/httpclient/graphql.go
+index 9fa62ee..805dc16 100644
+--- a/pkg/messagix/httpclient/graphql.go
++++ b/pkg/messagix/httpclient/graphql.go
+@@ -2,6 +2,7 @@ package httpclient
+ 
+ import (
+ 	"bytes"
++	"cmp"
+ 	"context"
+ 	"encoding/base64"
+ 	"encoding/hex"
+@@ -28,7 +29,7 @@ import (
+ // completely different API that takes a ton of different parameters
+ // and is used by a different client, despite also being called
+ // "graphql" in the url.
+-func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID string, familyDeviceID string) (*bloks.BloksBundle, error) {
++func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID, familyDeviceID, machineID string) (*bloks.BloksBundle, error) {
+ 	c.log.Debug().Str("bloks_app", appID).Msg("Making Bloks request")
+ 
+ 	variables := bloks.NewBloksRequest(doc, appID, inner)
+@@ -74,8 +75,7 @@ func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc,
+ 		headers.Set("x-fb-rmd", "fail=Server:INVALID_MAP,Default:INVALID_MAP;v=;ip=;tkn=;reqTime=0;recvTime=0")
+ 		headers.Set("x-graphql-client-library", "pando")
+ 
+-		// Not clear if this needs to be remembered
+-		headers.Set("x-meta-usdid-uuid", strings.ToUpper(uuid.New().String()))
++		headers.Set("x-meta-usdid-uuid", cmp.Or(c.USDID, strings.ToUpper(uuid.New().String())))
+ 
+ 		// Skip setting encoding headers since it messes up
+ 		// our own http library
+@@ -99,8 +99,9 @@ func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc,
+ 		headers.Set("x-fb-net-hni", "310260")
+ 		headers.Set("x-fb-sim-hni", "310240")
+ 
+-		// This probably needs to come from somewhere
+-		headers.Set("x-fb-integrity-machine-id", string(random.StringBytes(24)))
++		if machineID != "" {
++			headers.Set("x-fb-integrity-machine-id", machineID)
++		}
+ 
+ 		// Meaning unclear
+ 		did := uuid.New().String()
+diff --git a/pkg/messagix/httpclient/http.go b/pkg/messagix/httpclient/http.go
+index ebb56a6..18fddc5 100644
+--- a/pkg/messagix/httpclient/http.go
++++ b/pkg/messagix/httpclient/http.go
+@@ -46,6 +46,7 @@ type HTTPClient struct {
+ 	instagramNative atomic.Bool
+ 
+ 	LogRedactedLoginResponses bool
++	USDID                     string
+ }
+ 
+ type Client interface {
+diff --git a/pkg/messagix/messengerlite.go b/pkg/messagix/messengerlite.go
+index 1ee1585..d1e3484 100644
+--- a/pkg/messagix/messengerlite.go
++++ b/pkg/messagix/messengerlite.go
+@@ -3,6 +3,11 @@ package messagix
+ import (
+ 	"cmp"
+ 	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
+ 	"maps"
+@@ -31,6 +36,8 @@ type MessengerLiteMethods struct {
+ 	deviceID       uuid.UUID
+ 	familyDeviceID uuid.UUID
+ 	machineID      string
++	attestationKey *ecdsa.PrivateKey
++	usdid          string
+ 	nativeSession  *types.NativeSession
+ }
+ 
+@@ -50,6 +57,36 @@ func (m *MessengerLiteMethods) SetNativeSession(session *types.NativeSession) {
+ 	m.familyDeviceID = session.FamilyDeviceID
+ }
+ 
++func (m *MessengerLiteMethods) SetLoginDevice(device *types.MessengerLoginDevice) {
++	if m == nil || device == nil || device.DeviceID == uuid.Nil || device.FamilyDeviceID == uuid.Nil {
++		return
++	}
++	m.deviceID = device.DeviceID
++	m.familyDeviceID = device.FamilyDeviceID
++	m.machineID = device.MachineID
++	m.usdid = device.USDID
++	if der, err := base64.StdEncoding.DecodeString(device.AttestationKey); err == nil {
++		if key, err := x509.ParseECPrivateKey(der); err == nil && key.Curve == elliptic.P256() {
++			m.attestationKey = key
++		}
++	}
++}
++
++func (m *MessengerLiteMethods) GetLoginDevice() types.MessengerLoginDevice {
++	device := types.MessengerLoginDevice{
++		DeviceID:       m.deviceID,
++		FamilyDeviceID: m.familyDeviceID,
++		MachineID:      m.machineID,
++		USDID:          m.usdid,
++	}
++	if m.attestationKey != nil {
++		if der, err := x509.MarshalECPrivateKey(m.attestationKey); err == nil {
++			device.AttestationKey = base64.StdEncoding.EncodeToString(der)
++		}
++	}
++	return device
++}
++
+ func (fb *MessengerLiteMethods) GetSuggestedDeviceID() uuid.UUID {
+ 	if fb == nil {
+ 		return uuid.Nil
+@@ -77,8 +114,11 @@ func (fb *MessengerLiteMethods) getBrowserConfig() *bloks.BrowserConfig {
+ 			}
+ 			return encryptedPW, nil
+ 		},
+-		MakeBloksRequest: fb.client.http.MakeBloksRequest,
+-		FetchAsset:       fb.fetchAsset,
++		MakeBloksRequest: func(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID, familyDeviceID string) (*bloks.BloksBundle, error) {
++			return fb.client.http.MakeBloksRequest(ctx, doc, appID, inner, deviceID, familyDeviceID, fb.machineID)
++		},
++		FetchAsset:     fb.fetchAsset,
++		AttestationKey: fb.attestationKey,
+ 	}
+ }
+ 
+@@ -136,7 +176,7 @@ func (c *Client) FetchLightspeedKey(ctx context.Context) (*LightspeedKeyResponse
+ 	}
+ 	params := map[string]any{
+ 		"access_token": app.AccessToken,
+-		"device_id":    strings.ToUpper(c.MessengerLite.deviceID.String()),
++		"device_id":    bloks.FormatDeviceID(c.Platform, c.MessengerLite.deviceID),
+ 		"machine_id":   c.MessengerLite.machineID,
+ 		"version":      "3",
+ 	}
+@@ -343,13 +383,14 @@ func (m *MessengerLiteMethods) ExchangeTransientToken(ctx context.Context, acces
+ 	if !newCookies.IsLoggedIn() {
+ 		return nil, fmt.Errorf("session-for-app response is missing cookies: %v", newCookies.GetMissingCookieNames())
+ 	}
++	m.machineID = cmp.Or(resp.MachineID, m.machineID)
+ 	if m.client.Platform == types.MessengerLiteIOS && resp.AccessToken != "" {
+ 		m.SetNativeSession(&types.NativeSession{
+ 			AccessToken:    resp.AccessToken,
+ 			AppID:          useragent.MessengerLiteIOSAppID,
+ 			DeviceID:       m.deviceID,
+ 			FamilyDeviceID: m.familyDeviceID,
+-			MachineID:      cmp.Or(resp.MachineID, m.machineID),
++			MachineID:      m.machineID,
+ 		})
+ 	} else if m.client.Platform == types.MessengerLiteAndroid {
+ 		uid, err := resp.UID.Int64()
+@@ -363,7 +404,7 @@ func (m *MessengerLiteMethods) ExchangeTransientToken(ctx context.Context, acces
+ 			AppID:          useragent.MessengerLiteAndroidAppID,
+ 			DeviceID:       m.deviceID,
+ 			FamilyDeviceID: m.familyDeviceID,
+-			MachineID:      cmp.Or(resp.MachineID, m.machineID),
++			MachineID:      m.machineID,
+ 		})
+ 	}
+ 	return newCookies, nil
+@@ -381,10 +422,26 @@ func (m *MessengerLiteMethods) SetMachineID(machineID string) {
+ 
+ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[string]string) (*bridgev2.LoginStep, *cookies.Cookies, error) {
+ 	if m.browser == nil {
++		if m.attestationKey == nil {
++			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++			if err != nil {
++				return nil, nil, fmt.Errorf("generate attestation key: %w", err)
++			}
++			m.attestationKey = key
++		}
++		if m.usdid == "" {
++			m.usdid = strings.ToUpper(uuid.New().String())
++		}
++		m.client.http.USDID = m.usdid
+ 		b, err := bloks.NewBrowser(m.getBrowserConfig())
+ 		if err != nil {
+ 			return nil, nil, fmt.Errorf("construct browser: %w", err)
+ 		}
++		if m.deviceID != uuid.Nil && m.familyDeviceID != uuid.Nil {
++			b.Bridge.DeviceID = bloks.FormatDeviceID(m.client.Platform, m.deviceID)
++			b.Bridge.FamilyDeviceID = bloks.FormatDeviceID(m.client.Platform, m.familyDeviceID)
++			b.Bridge.MachineID = m.machineID
++		}
+ 		m.browser = b
+ 
+ 		// these values are generated by us, they are known safe
+@@ -445,6 +502,7 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
+ 	if newCookies.GetUserID() <= 0 || (loginRespPayload.UID != 0 && loginRespPayload.UID != newCookies.GetUserID()) {
+ 		return nil, nil, loginerrors.TokenExchange
+ 	}
++	m.machineID = cmp.Or(loginRespPayload.MachineID, m.machineID)
+ 	if m.client.Platform.IsMessengerLite() && loginRespPayload.AccessToken != "" {
+ 		app, err := m.client.getMessengerLiteApp()
+ 		if err != nil {
+@@ -455,7 +513,7 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
+ 			AppID:          app.AppID,
+ 			DeviceID:       m.deviceID,
+ 			FamilyDeviceID: m.familyDeviceID,
+-			MachineID:      loginRespPayload.MachineID,
++			MachineID:      m.machineID,
+ 		})
+ 	}
+ 	return nil, newCookies, nil
+diff --git a/pkg/messagix/types/native_session.go b/pkg/messagix/types/native_session.go
+index c80c032..aae8490 100644
+--- a/pkg/messagix/types/native_session.go
++++ b/pkg/messagix/types/native_session.go
+@@ -9,3 +9,11 @@ type NativeSession struct {
+ 	FamilyDeviceID uuid.UUID `json:"family_device_id"`
+ 	MachineID      string    `json:"machine_id,omitempty"`
+ }
++
++type MessengerLoginDevice struct {
++	DeviceID       uuid.UUID
++	FamilyDeviceID uuid.UUID
++	MachineID      string
++	AttestationKey string
++	USDID          string
++}
+diff --git a/pkg/messagix/useragent/useragent.go b/pkg/messagix/useragent/useragent.go
+index 4073459..36dd234 100644
+--- a/pkg/messagix/useragent/useragent.go
++++ b/pkg/messagix/useragent/useragent.go
+@@ -26,12 +26,12 @@ const IGAndroidAppID = "567067343352427"
+ 
+ const MessengerLiteIOSAppID = "437626316973788"
+ const MessengerLiteIOSAccessToken = MessengerLiteIOSAppID + "|3e1a7033ae7883bfb31f35375bad9c7a"
+-const MessengerLiteIOSUserAgent = "LightSpeed [FBAN/MessengerLiteForiOS;FBAV/571.0.0.18.106;FBBV/1022444107;FBDV/iPhone10,3;FBMD/iPhone;FBSN/iOS;FBSV/16.7.2;FBSS/3;FBCR/;FBID/phone;FBLC/en_US;FBOP/0]"
++const MessengerLiteIOSUserAgent = "LightSpeed [FBAN/MessengerLiteForiOS;FBAV/586.0.0.32.108;FBBV/1105932679;FBDV/iPhone16,1;FBMD/iPhone;FBSN/iOS;FBSV/27.2.1;FBSS/3;FBCR/;FBID/phone;FBLC/en_US;FBOP/0]"
+ 
+ const MessengerLiteAndroidAppID = "256002347743983"
+ const MessengerLiteAndroidAccessToken = MessengerLiteAndroidAppID + "|374e60f8b9bb6b8cbb30f78030438895"
+-const MessengerLiteAndroidUserAgent = "Dalvik/2.1.0 (Linux; U; Android 16; Pixel 7 Build/BP2A.250805.005) [FBAN/Orca-Android;FBAV/584.1.0.61.98;FBPN/com.facebook.orca;FBLC/en_US;FBBV/1096943644;FBCR/Tello;FBMF/Google;FBBD/google;FBDV/Pixel 7;FBSV/16;FBCA/arm64-v8a:null;FBDM/{density=2.625,width=1080,height=2400};FB_FW/1;]"
+-const MessengerLiteAndroidBuild = 346817025
++const MessengerLiteAndroidUserAgent = "Dalvik/2.1.0 (Linux; U; Android 16; Pixel 7 Build/BP2A.250805.005) [FBAN/Orca-Android;FBAV/587.0.0.54.96;FBPN/com.facebook.orca;FBLC/en_US;FBBV/1111334203;FBCR/Tello;FBMF/Google;FBBD/google;FBDV/Pixel 7;FBSV/16;FBCA/arm64-v8a:null;FBDM/{density=2.625,width=1080,height=2400};FB_FW/1;]"
++const MessengerLiteAndroidBuild = 347415355
+ 
+ const IGDUserAgent = "WMI Web"
+ 
+diff --git a/pkg/metadb/00-latest-schema.sql b/pkg/metadb/00-latest-schema.sql
+index f0e2274..c9f43d3 100644
+--- a/pkg/metadb/00-latest-schema.sql
++++ b/pkg/metadb/00-latest-schema.sql
+@@ -1,4 +1,4 @@
+--- v0 -> v18 (compatible with v11+): Latest schema
++-- v0 -> v19 (compatible with v11+): Latest schema
+ CREATE TABLE meta_thread (
+     parent_key BIGINT NOT NULL,
+     thread_key BIGINT NOT NULL,
+@@ -145,3 +145,18 @@ CREATE TABLE meta_poll (
+         REFERENCES message (rowid) ON DELETE CASCADE ON UPDATE CASCADE
+ );
+ CREATE INDEX meta_poll_message_idx ON meta_poll (message_rowid);
++
++CREATE TABLE meta_messenger_login_device (
++    bridge_id        TEXT NOT NULL,
++    user_mxid        TEXT NOT NULL,
++    app_id           TEXT NOT NULL,
++    device_id        TEXT NOT NULL,
++    family_device_id TEXT NOT NULL,
++    machine_id       TEXT NOT NULL,
++    attestation_key  TEXT NOT NULL,
++    usdid            TEXT NOT NULL,
++
++    PRIMARY KEY (bridge_id, user_mxid, app_id),
++    CONSTRAINT meta_messenger_login_device_user_fkey FOREIGN KEY (bridge_id, user_mxid)
++        REFERENCES "user" (bridge_id, mxid) ON DELETE CASCADE ON UPDATE CASCADE
++);
+diff --git a/pkg/metadb/19-messenger-login-device.sql b/pkg/metadb/19-messenger-login-device.sql
+new file mode 100644
+index 0000000..987923f
+--- /dev/null
++++ b/pkg/metadb/19-messenger-login-device.sql
+@@ -0,0 +1,15 @@
++-- v19 (compatible with v11+): Persist the Messenger app-installation identity used for logins
++CREATE TABLE meta_messenger_login_device (
++    bridge_id        TEXT NOT NULL,
++    user_mxid        TEXT NOT NULL,
++    app_id           TEXT NOT NULL,
++    device_id        TEXT NOT NULL,
++    family_device_id TEXT NOT NULL,
++    machine_id       TEXT NOT NULL,
++    attestation_key  TEXT NOT NULL,
++    usdid            TEXT NOT NULL,
++
++    PRIMARY KEY (bridge_id, user_mxid, app_id),
++    CONSTRAINT meta_messenger_login_device_user_fkey FOREIGN KEY (bridge_id, user_mxid)
++        REFERENCES "user" (bridge_id, mxid) ON DELETE CASCADE ON UPDATE CASCADE
++);
+diff --git a/pkg/metadb/database.go b/pkg/metadb/database.go
+index c24bc8c..c26676f 100644
+--- a/pkg/metadb/database.go
++++ b/pkg/metadb/database.go
+@@ -112,6 +112,37 @@ func (db *MetaDB) PutInstagramLoginDevice(ctx context.Context, userID id.UserID,
+ 	return err
+ }
+ 
++func (db *MetaDB) GetMessengerLoginDevice(ctx context.Context, userID id.UserID, appID string) (*types.MessengerLoginDevice, error) {
++	device := &types.MessengerLoginDevice{}
++	err := db.QueryRow(ctx, `
++		SELECT device_id, family_device_id, machine_id, attestation_key, usdid
++		FROM meta_messenger_login_device
++		WHERE bridge_id = $1 AND user_mxid = $2 AND app_id = $3
++	`, db.BridgeID, userID, appID).Scan(&device.DeviceID, &device.FamilyDeviceID, &device.MachineID, &device.AttestationKey, &device.USDID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	return device, nil
++}
++
++func (db *MetaDB) PutMessengerLoginDevice(ctx context.Context, userID id.UserID, appID string, device types.MessengerLoginDevice) error {
++	_, err := db.Exec(ctx, `
++		INSERT INTO meta_messenger_login_device (
++			bridge_id, user_mxid, app_id, device_id, family_device_id, machine_id, attestation_key, usdid
++		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
++		ON CONFLICT (bridge_id, user_mxid, app_id) DO UPDATE SET
++			device_id = excluded.device_id,
++			family_device_id = excluded.family_device_id,
++			machine_id = excluded.machine_id,
++			attestation_key = excluded.attestation_key,
++			usdid = excluded.usdid
++	`, db.BridgeID, userID, appID, device.DeviceID, device.FamilyDeviceID, device.MachineID, device.AttestationKey, device.USDID)
++	return err
++}
++
+ func (db *MetaDB) PutThread(ctx context.Context, parentKey, threadKey int64, messageID string) error {
+ 	_, err := db.Exec(ctx, `
+ 		INSERT INTO meta_thread (parent_key, thread_key, message_id)

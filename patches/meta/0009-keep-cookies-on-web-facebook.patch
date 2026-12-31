@@ -1,0 +1,98 @@
+diff --git a/pkg/messagix/httpclient/http.go b/pkg/messagix/httpclient/http.go
+index e07e18d..19ca120 100644
+--- a/pkg/messagix/httpclient/http.go
++++ b/pkg/messagix/httpclient/http.go
+@@ -527,9 +527,31 @@ func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) e
+ 	if req.URL.Path == "/login.php" {
+ 		return fmt.Errorf("%w to %s", ErrTokenInvalidatedRedirect, req.URL.String())
+ 	}
++	// net/http drops the Cookie header when the host changes, but Facebook sends
++	// some networks (IPv6 ones, for example) from www. to web.facebook.com, and
++	// a browser's cookies are valid on both.
++	if len(via) > 0 && req.Header.Get("Cookie") == "" && isSameMetaSite(via[0].URL, req.URL) {
++		if cookie := via[0].Header.Get("Cookie"); cookie != "" {
++			req.Header.Set("Cookie", cookie)
++		}
++	}
+ 	return nil
+ }
+ 
++// isSameMetaSite reports whether both URLs are on the same Meta domain, over
++// HTTPS on the default port, so that the cookies of one belong to the other.
++func isSameMetaSite(from, to *url.URL) bool {
++	if from.Scheme != "https" || to.Scheme != "https" || from.Port() != "" || to.Port() != "" {
++		return false
++	}
++	for _, site := range []string{".facebook.com", ".messenger.com", ".instagram.com"} {
++		if strings.HasSuffix(from.Hostname(), site) && strings.HasSuffix(to.Hostname(), site) {
++			return true
++		}
++	}
++	return false
++}
++
+ func (c *HTTPClient) MakeRequest(
+ 	ctx context.Context,
+ 	url string,
+diff --git a/pkg/messagix/httpclient/redirect_test.go b/pkg/messagix/httpclient/redirect_test.go
+new file mode 100644
+index 0000000..9c283c0
+--- /dev/null
++++ b/pkg/messagix/httpclient/redirect_test.go
+@@ -0,0 +1,56 @@
++package httpclient
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/rs/zerolog"
++)
++
++type roundTripFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++// Over IPv6 Facebook answers www.facebook.com/messages with a redirect to
++// web.facebook.com, where a request without the session cookies ends at
++// login.php. Other sites must never see the cookies.
++func TestRedirectKeepsCookiesWithinSite(t *testing.T) {
++	for _, tc := range []struct {
++		name, from, to string
++		keep           bool
++	}{
++		{"www to web", "https://www.facebook.com/messages", "https://web.facebook.com/messages?_rdc=1&_rdr", true},
++		{"other site", "https://www.facebook.com/messages", "https://example.com/messages", false},
++		{"lookalike", "https://www.facebook.com/messages", "https://web.evilfacebook.com/messages", false},
++		{"plain http", "https://www.facebook.com/messages", "http://web.facebook.com/messages", false},
++		{"other port", "https://www.facebook.com/messages", "https://web.facebook.com:8443/messages", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			log := zerolog.Nop()
++			c := &HTTPClient{log: &log}
++			cli := &http.Client{CheckRedirect: c.checkHTTPRedirect}
++			cli.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}
++				if r.URL.String() == tc.from {
++					resp.StatusCode = 302
++					resp.Header.Set("Location", tc.to)
++				} else if r.Header.Get("Cookie") == "" {
++					resp.StatusCode = 302
++					resp.Header.Set("Location", "/login.php")
++				}
++				return resp, nil
++			})
++			req, _ := http.NewRequest(http.MethodGet, tc.from, nil)
++			req.Header.Set("cookie", "c_user=1; xs=2")
++			resp, err := cli.Do(req)
++			if tc.keep && (err != nil || resp.StatusCode != 200) {
++				t.Fatalf("cookies were dropped: %v", err)
++			} else if !tc.keep && !errors.Is(err, ErrTokenInvalidatedRedirect) {
++				t.Fatalf("cookies were sent to %s (err %v)", tc.to, err)
++			}
++		})
++	}
++}

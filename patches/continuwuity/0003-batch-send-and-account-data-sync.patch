@@ -1,5 +1,5 @@
 diff --git a/src/api/client/account_data.rs b/src/api/client/account_data.rs
-index 60fec42ab..94dd89822 100644
+index bc9dc4ba..389a665f 100644
 --- a/src/api/client/account_data.rs
 +++ b/src/api/client/account_data.rs
 @@ -1,6 +1,6 @@
@@ -40,7 +40,7 @@ index 60fec42ab..94dd89822 100644
 +			}),
 +		)
 +		.expect("Serialized room account data");
-+		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++		if let Err(e) = services.sending.send_edu_appservice_room(&body.room_id, buf).await {
 +			warn!(room_id = %body.room_id, event_type = %event_type_s, "Failed to queue room account data for appservices: {e}");
 +		}
 +	}
@@ -50,7 +50,7 @@ index 60fec42ab..94dd89822 100644
  
 diff --git a/src/api/client/beeper_batch_send.rs b/src/api/client/beeper_batch_send.rs
 new file mode 100644
-index 000000000..12b722071
+index 00000000..01693ae0
 --- /dev/null
 +++ b/src/api/client/beeper_batch_send.rs
 @@ -0,0 +1,49 @@
@@ -91,7 +91,7 @@ index 000000000..12b722071
 +		return Err!(Request(MissingToken("Missing access token.")));
 +	};
 +
-+	if services.appservice.find_from_token(&token).await.is_err() {
++	if services.appservice.find_from_token(&token).is_err() {
 +		return Err!(Request(Forbidden("Only appservices can use batch_send.")));
 +	}
 +
@@ -104,7 +104,7 @@ index 000000000..12b722071
 +	Ok(Json(json!({ "event_ids": event_ids })))
 +}
 diff --git a/src/api/client/mod.rs b/src/api/client/mod.rs
-index c0bb2dc98..5fb8a4ca8 100644
+index fa372a67..64d5a4f6 100644
 --- a/src/api/client/mod.rs
 +++ b/src/api/client/mod.rs
 @@ -4,6 +4,7 @@
@@ -124,7 +124,7 @@ index c0bb2dc98..5fb8a4ca8 100644
  pub(super) use context::*;
  pub(super) use dehydrated_device::*;
 diff --git a/src/api/client/tag.rs b/src/api/client/tag.rs
-index 7a7c11f79..05bfc2bad 100644
+index 7a7c11f7..d36761ab 100644
 --- a/src/api/client/tag.rs
 +++ b/src/api/client/tag.rs
 @@ -1,7 +1,8 @@
@@ -169,7 +169,7 @@ index 7a7c11f79..05bfc2bad 100644
 +			}),
 +		)
 +		.expect("Serialized m.tag account data");
-+		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++		if let Err(e) = services.sending.send_edu_appservice_room(&body.room_id, buf).await {
 +			warn!(room_id = %body.room_id, "Failed to queue m.tag for appservices: {e}");
 +		}
 +	}
@@ -201,7 +201,7 @@ index 7a7c11f79..05bfc2bad 100644
 +			}),
 +		)
 +		.expect("Serialized m.tag account data");
-+		if let Err(e) = services.sending.send_edu_appservices(&body.room_id, buf).await {
++		if let Err(e) = services.sending.send_edu_appservice_room(&body.room_id, buf).await {
 +			warn!(room_id = %body.room_id, "Failed to queue m.tag for appservices: {e}");
 +		}
 +	}
@@ -210,27 +210,38 @@ index 7a7c11f79..05bfc2bad 100644
  }
  
 diff --git a/src/api/client/unversioned.rs b/src/api/client/unversioned.rs
-index 8f5233aaf..a3ab37aa7 100644
+index 39862673..a205a182 100644
 --- a/src/api/client/unversioned.rs
 +++ b/src/api/client/unversioned.rs
-@@ -31,6 +31,12 @@ pub(crate) async fn get_supported_versions_route(
- 		unstable_features.insert("org.matrix.msc4354".to_owned(), true);
- 	}
- 
+@@ -27,7 +27,13 @@ pub(crate) async fn get_supported_versions_route(
+ 	State(services): State<crate::State>,
+ 	_body: Ruma<get_supported_versions::Request>,
+ ) -> Result<get_supported_versions::Response> {
+-	let unstable_features = unstable_features(&services.config.experiments);
++	let mut unstable_features = unstable_features(&services.config.experiments);
++
 +	// Beeper bridge extensions supported by our local homeserver patches:
 +	// batch_send for paginated historical backfill, and room account data for
 +	// bidirectional mute/tag/marked_unread sync.
 +	unstable_features.insert("com.beeper.batch_sending".to_owned(), true);
 +	unstable_features.insert("com.beeper.account_data_mute".to_owned(), true);
-+
+ 
  	Ok(assign!(get_supported_versions::Response::new(versions()), {
  		unstable_features
- 	}))
 diff --git a/src/api/router.rs b/src/api/router.rs
-index a7f8c6145..c59567abc 100644
+index 0eff6408..64f01a24 100644
 --- a/src/api/router.rs
 +++ b/src/api/router.rs
-@@ -145,6 +145,10 @@ pub fn build(router: Router<State>, state: State) -> Router<State> {
+@@ -8,7 +8,7 @@
+ use axum::{
+ 	Router,
+ 	response::{IntoResponse, Redirect},
+-	routing::{any, get},
++	routing::{any, get, post},
+ };
+ use conduwuit::{config::experiments::ToggledExperiment, err};
+ pub(super) use conduwuit_service::state::State;
+@@ -149,6 +149,10 @@ pub fn build(router: Router<State>, state: State) -> Router<State> {
  		.ruma_route(&client::sync_events_v5_route)
  		.ruma_route(&client::get_context_route)
  		.ruma_route(&client::get_message_events_route)
@@ -242,7 +253,7 @@ index a7f8c6145..c59567abc 100644
  		.ruma_route(&client::turn_server_route)
  		.ruma_route(&client::send_event_to_device_route)
 diff --git a/src/service/rooms/timeline/backfill.rs b/src/service/rooms/timeline/backfill.rs
-index ece996f6e..d1389d3a6 100644
+index ff78e9ff..2f89f04a 100644
 --- a/src/service/rooms/timeline/backfill.rs
 +++ b/src/service/rooms/timeline/backfill.rs
 @@ -1,22 +1,52 @@
@@ -305,7 +316,7 @@ index ece996f6e..d1389d3a6 100644
  
  impl super::Service {
  	/// Performs backfill, if it is required.
-@@ -315,4 +345,196 @@ pub(crate) async fn candidate_backfill_servers(
+@@ -309,4 +339,199 @@ pub(crate) async fn candidate_backfill_servers(
  		debug!(?candidate_backfill_servers, "Found candidate servers for backfill");
  		candidate_backfill_servers
  	}
@@ -399,7 +410,7 @@ index ece996f6e..d1389d3a6 100644
 +		}
 +
 +		let mut out_ids: Vec<Option<OwnedEventId>> = vec![None; prepared.len()];
-+		let mut last_normal_count: Option<u64> = None;
++		let mut last_forward: Option<(u64, OwnedEventId)> = None;
 +
 +		let order: Vec<usize> = if use_forward {
 +			(0..prepared.len()).collect()
@@ -429,16 +440,20 @@ index ece996f6e..d1389d3a6 100644
 +				let count = PduCount::Normal(c);
 +				let pdu_id: RawPduId = PduId { shortroomid, shorteventid: count }.into();
 +				self.db
-+					.append_pdu(&pdu_id, &pdu, room_id, &pdu_json, count)
++					.append_pdu(&pdu_id, &pdu, room_id, &pdu_json, count, pdu.origin_server_ts())
 +					.await;
-+				last_normal_count = Some(c);
++				last_forward = Some((c, pdu.event_id.clone()));
 +				(pdu_id, count)
 +			} else {
 +				let c: i64 = self.services.globals.next_count()?.try_into()?;
 +				let count = PduCount::Backfilled(validated!(0 - c));
 +				let pdu_id: RawPduId = PduId { shortroomid, shorteventid: count }.into();
-+				self.db
-+					.prepend_backfill_pdu(&pdu_id, &pdu.event_id, &pdu_json);
++				self.db.prepend_backfill_pdu(
++					&pdu_id,
++					&pdu.event_id,
++					&pdu_json,
++					pdu.origin_server_ts(),
++				);
 +				(pdu_id, count)
 +			};
 +
@@ -488,13 +503,12 @@ index ece996f6e..d1389d3a6 100644
 +				self.services
 +					.user
 +					.reset_notification_counts(user_id, room_id);
-+				if let Some(c) = last_normal_count {
++				if let Some((c, event_id)) = &last_forward {
 +					self.services
 +						.read_receipt
-+						.private_read_set(room_id, user_id, c);
++						.private_read_set(room_id, user_id, event_id, *c)
++						.await;
 +				}
-+			} else if req.send_notification && last_normal_count.is_some() {
-+				// Leave unread count untouched when notifications were not requested.
 +			}
 +			self.services.sync.wake_all_joined(room_id).await;
 +		}
@@ -503,19 +517,14 @@ index ece996f6e..d1389d3a6 100644
 +	}
  }
 diff --git a/src/service/rooms/timeline/mod.rs b/src/service/rooms/timeline/mod.rs
-index 715d52855..47cfc5e67 100644
+index 15774c2e..9a51a341 100644
 --- a/src/service/rooms/timeline/mod.rs
 +++ b/src/service/rooms/timeline/mod.rs
-@@ -27,7 +27,11 @@
- use serde::Deserialize;
+@@ -33,6 +33,7 @@
  
  use self::data::Data;
--pub use self::{create::pdu_fits, data::PdusIterItem};
-+pub use self::{
+ pub use self::{
 +	backfill::{BatchSendEvent, BatchSendRequest},
-+	create::pdu_fits,
-+	data::PdusIterItem,
-+};
- use crate::{
- 	Dep, account_data, admin, appservice, config, globals, pusher, rooms, sending, server_keys,
- 	sync, users,
+ 	create::pdu_fits,
+ 	data::{PdusIterItem, TIMESTAMP_INDEX_MIGRATION, roomts_key},
+ };

@@ -1,9 +1,9 @@
 diff --git a/pkg/connector/botbuttons.go b/pkg/connector/botbuttons.go
 new file mode 100644
-index 00000000..3b75c7fd
+index 00000000..b8c867dd
 --- /dev/null
 +++ b/pkg/connector/botbuttons.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,220 @@
 +// mautrix-telegram - A Matrix-Telegram puppeting bridge.
 +// Copyright (C) 2026 OnceMsg
 +//
@@ -70,70 +70,83 @@ index 00000000..3b75c7fd
 +	RequiresPassword bool `json:"requires_password,omitempty"`
 +}
 +
-+func convertBotButton(b tg.KeyboardButtonClass) BotButton {
-+	out := BotButton{Text: b.GetText(), Type: "other"}
-+	if style, ok := b.GetStyle(); ok {
-+		switch {
-+		case style.BgPrimary:
-+			out.Style = "primary"
-+		case style.BgDanger:
-+			out.Style = "danger"
-+		case style.BgSuccess:
-+			out.Style = "success"
-+		}
++func newBotButton(text string, style tg.KeyboardButtonStyle) BotButton {
++	out := BotButton{Text: text, Type: "other"}
++	switch {
++	case style.BgPrimary:
++		out.Style = "primary"
++	case style.BgDanger:
++		out.Style = "danger"
++	case style.BgSuccess:
++		out.Style = "success"
 +	}
-+	switch b := b.(type) {
-+	case *tg.KeyboardButton:
-+		out.Type = "text"
-+	case *tg.KeyboardButtonCallback:
++	return out
++}
++
++// convertInlineButton converts a button under a message.
++func convertInlineButton(b tg.KeyboardInlineButton) BotButton {
++	out := newBotButton(b.Text, b.Style)
++	switch t := b.Type.(type) {
++	case *tg.InlineButtonTypeCallback:
 +		out.Type = "callback"
-+		out.Data = base64.StdEncoding.EncodeToString(b.Data)
-+		out.RequiresPassword = b.RequiresPassword
-+	case *tg.KeyboardButtonURL:
++		out.Data = base64.StdEncoding.EncodeToString(t.Data)
++		out.RequiresPassword = t.RequiresPassword
++	case *tg.InlineButtonTypeURL:
 +		out.Type = "url"
-+		out.URL = b.URL
-+	case *tg.KeyboardButtonURLAuth:
++		out.URL = t.URL
++	case *tg.InlineButtonTypeURLAuth:
 +		out.Type = "login_url"
-+		out.URL = b.URL
-+	case *tg.KeyboardButtonWebView:
++		out.URL = t.URL
++	case *tg.InlineButtonTypeWebView:
 +		out.Type = "web_app"
-+		out.URL = b.URL
-+	case *tg.KeyboardButtonSimpleWebView:
-+		out.Type = "web_app"
-+		out.URL = b.URL
-+	case *tg.KeyboardButtonCopy:
++		out.URL = t.URL
++	case *tg.InlineButtonTypeCopy:
 +		out.Type = "copy"
-+		out.Value = b.CopyText
-+	case *tg.KeyboardButtonSwitchInline:
++		out.Value = t.CopyText
++	case *tg.InlineButtonTypeSwitchInline:
 +		out.Type = "switch_inline"
-+		out.Value = b.Query
-+	case *tg.KeyboardButtonGame:
++		out.Value = t.Query
++	case *tg.InlineButtonTypeGame:
 +		out.Type = "game"
-+	case *tg.KeyboardButtonBuy:
++	case *tg.InlineButtonTypeBuy:
 +		out.Type = "buy"
-+	case *tg.KeyboardButtonRequestPhone:
-+		out.Type = "request_phone"
-+	case *tg.KeyboardButtonRequestGeoLocation:
-+		out.Type = "request_location"
-+	case *tg.KeyboardButtonRequestPoll:
-+		out.Type = "request_poll"
-+	case *tg.KeyboardButtonRequestPeer:
-+		out.Type = "request_peer"
-+	case *tg.KeyboardButtonUserProfile:
++	case *tg.InlineButtonTypeUserProfile:
 +		out.Type = "user_profile"
 +	}
 +	return out
 +}
 +
-+func convertBotRows(rows []tg.KeyboardButtonRow) [][]BotButton {
++// convertReplyButton converts a button of a keyboard above the composer.
++func convertReplyButton(b tg.KeyboardButton) BotButton {
++	out := newBotButton(b.Text, b.Style)
++	switch t := b.Type.(type) {
++	case *tg.ButtonTypeDefault:
++		out.Type = "text"
++	case *tg.ButtonTypeSimpleWebView:
++		out.Type = "web_app"
++		out.URL = t.URL
++	case *tg.ButtonTypeRequestPhone:
++		out.Type = "request_phone"
++	case *tg.ButtonTypeRequestGeoLocation:
++		out.Type = "request_location"
++	case *tg.ButtonTypeRequestPoll:
++		out.Type = "request_poll"
++	case *tg.ButtonTypeRequestPeer:
++		out.Type = "request_peer"
++	}
++	return out
++}
++
++// convertBotRows converts the non-empty rows of a keyboard.
++func convertBotRows[Row, Button any](rows []Row, buttons func(Row) []Button, convert func(Button) BotButton) [][]BotButton {
 +	out := make([][]BotButton, 0, len(rows))
 +	for _, row := range rows {
-+		buttons := make([]BotButton, 0, len(row.Buttons))
-+		for _, b := range row.Buttons {
-+			buttons = append(buttons, convertBotButton(b))
++		var converted []BotButton
++		for _, b := range buttons(row) {
++			converted = append(converted, convert(b))
 +		}
-+		if len(buttons) > 0 {
-+			out = append(out, buttons)
++		if len(converted) > 0 {
++			out = append(out, converted)
 +		}
 +	}
 +	return out
@@ -146,13 +159,13 @@ index 00000000..3b75c7fd
 +	// which only a message decoded from the wire has.
 +	switch markup := msg.ReplyMarkup.(type) {
 +	case *tg.ReplyInlineMarkup:
-+		rows := convertBotRows(markup.Rows)
++		rows := convertBotRows(markup.Rows, func(r tg.KeyboardInlineButtonRow) []tg.KeyboardInlineButton { return r.Buttons }, convertInlineButton)
 +		if len(rows) == 0 {
 +			return nil
 +		}
 +		return &BotKeyboard{Kind: "inline", Rows: rows}
 +	case *tg.ReplyKeyboardMarkup:
-+		rows := convertBotRows(markup.Rows)
++		rows := convertBotRows(markup.Rows, func(r tg.KeyboardButtonRow) []tg.KeyboardButton { return r.Buttons }, convertReplyButton)
 +		if len(rows) == 0 {
 +			return nil
 +		}
@@ -173,9 +186,6 @@ index 00000000..3b75c7fd
 +// hashBytes is what the keyboard adds to the message's content hash, so an
 +// edit that only changes the buttons (bots do that a lot) is bridged.
 +func (k *BotKeyboard) hashBytes() []byte {
-+	if k == nil {
-+		return nil
-+	}
 +	data, _ := json.Marshal(k)
 +	return data
 +}
@@ -214,26 +224,75 @@ index 00000000..3b75c7fd
 +	}
 +	return answer.Message, answer.Alert, answer.URL, nil
 +}
+diff --git a/pkg/connector/botbuttons_test.go b/pkg/connector/botbuttons_test.go
+new file mode 100644
+index 00000000..c80151cc
+--- /dev/null
++++ b/pkg/connector/botbuttons_test.go
+@@ -0,0 +1,48 @@
++package connector
++
++import (
++	"encoding/base64"
++	"reflect"
++	"testing"
++
++	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
++)
++
++func TestConvertReplyMarkup(t *testing.T) {
++	inline := &tg.Message{ReplyMarkup: &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{
++		{Buttons: []tg.KeyboardInlineButton{
++			{Text: "Yes", Style: tg.KeyboardButtonStyle{BgSuccess: true}, Type: &tg.InlineButtonTypeCallback{Data: []byte("y"), RequiresPassword: true}},
++			{Text: "Site", Type: &tg.InlineButtonTypeURL{URL: "https://example.com"}},
++			{Text: "Copy", Type: &tg.InlineButtonTypeCopy{CopyText: "code"}},
++			{Text: "Off", Type: &tg.InlineButtonTypeDisabled{}},
++		}},
++		{},
++	}}}
++	reply := &tg.Message{ReplyMarkup: &tg.ReplyKeyboardMarkup{SingleUse: true, Rows: []tg.KeyboardButtonRow{
++		{Buttons: []tg.KeyboardButton{
++			{Text: "Hello", Type: &tg.ButtonTypeDefault{}},
++			{Text: "Phone", Type: &tg.ButtonTypeRequestPhone{}},
++		}},
++	}}}
++	for name, tc := range map[string]struct {
++		msg  *tg.Message
++		want *BotKeyboard
++	}{
++		"inline": {inline, &BotKeyboard{Kind: "inline", Rows: [][]BotButton{{
++			{Text: "Yes", Type: "callback", Data: base64.StdEncoding.EncodeToString([]byte("y")), Style: "success", RequiresPassword: true},
++			{Text: "Site", Type: "url", URL: "https://example.com"},
++			{Text: "Copy", Type: "copy", Value: "code"},
++			{Text: "Off", Type: "other"},
++		}}}},
++		"reply": {reply, &BotKeyboard{Kind: "reply", SingleUse: true, Rows: [][]BotButton{{
++			{Text: "Hello", Type: "text"},
++			{Text: "Phone", Type: "request_phone"},
++		}}}},
++		"hide": {&tg.Message{ReplyMarkup: &tg.ReplyKeyboardHide{}}, &BotKeyboard{Kind: "hide"}},
++		"none": {&tg.Message{}, nil},
++	} {
++		if got := convertReplyMarkup(tc.msg); !reflect.DeepEqual(got, tc.want) {
++			t.Errorf("%s: got %+v, want %+v", name, got, tc.want)
++		}
++	}
++}
 diff --git a/pkg/connector/tomatrix.go b/pkg/connector/tomatrix.go
-index 2c28470b..3a7399c9 100644
+index aeac2e08..659eef3c 100644
 --- a/pkg/connector/tomatrix.go
 +++ b/pkg/connector/tomatrix.go
-@@ -250,6 +250,8 @@ func (tc *TelegramClient) convertToMatrix(
+@@ -279,6 +279,13 @@ func (tc *TelegramClient) convertToMatrix(
  		cm.Parts[0].Content.BeeperPerMessageProfile = perMessageProfile
  		cm.Parts[0].Content.AddPerMessageProfileFallback()
  	}
-+	keyboard := convertReplyMarkup(msg)
-+	hasher.Write(keyboard.hashBytes())
++	if keyboard := convertReplyMarkup(msg); keyboard != nil {
++		hasher.Write(keyboard.hashBytes())
++		if cm.Parts[0].Extra == nil {
++			cm.Parts[0].Extra = make(map[string]any)
++		}
++		cm.Parts[0].Extra[BotButtonsKey] = keyboard
++	}
  	cm.Parts[0].DBMetadata = &MessageMetadata{
  		ContentHash: hasher.Sum(nil),
  		ContentURI:  contentURI,
-@@ -303,6 +305,9 @@ func (tc *TelegramClient) convertToMatrix(
- 	if externalURL := getMessageLink(msg); externalURL != "" {
- 		cm.Parts[0].Extra["external_url"] = externalURL
- 	}
-+	if keyboard != nil {
-+		cm.Parts[0].Extra[BotButtonsKey] = keyboard
-+	}
- 	if len(cm.Parts) > 1 {
- 		log.Warn().Int("part_count", len(cm.Parts)).Msg("Message has multiple parts")
- 		for i, part := range cm.Parts[1:] {

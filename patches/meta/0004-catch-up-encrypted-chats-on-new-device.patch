@@ -1,8 +1,8 @@
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index 7b84aa3..c9d81f9 100644
+index d923cbb..964259a 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -590,6 +590,7 @@ func (m *MetaClient) connectE2EE() error {
+@@ -602,6 +602,7 @@ func (m *MetaClient) connectE2EE() error {
  		if err != nil {
  			return fmt.Errorf("failed to save device ID to user login: %w", err)
  		}
@@ -298,10 +298,10 @@ index 0000000..c1c4a31
 +	return portals, nil
 +}
 diff --git a/pkg/connector/handlewhatsapp.go b/pkg/connector/handlewhatsapp.go
-index 116a8ca..6fe7a68 100644
+index a4ca1d6..7016da5 100644
 --- a/pkg/connector/handlewhatsapp.go
 +++ b/pkg/connector/handlewhatsapp.go
-@@ -103,6 +103,9 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
+@@ -108,6 +108,9 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
  		m.e2eeLogoutRetried.Store(false)
  		m.waState = status.BridgeState{StateEvent: status.StateConnected}
  		m.sendBridgeState(m.waState)

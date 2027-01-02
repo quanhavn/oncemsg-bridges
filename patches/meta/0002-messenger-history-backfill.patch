@@ -1,8 +1,8 @@
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index c3a081b..7b84aa3 100644
+index 83ef7f9..d923cbb 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -195,6 +195,7 @@ func (m *MetaClient) Connect(ctx context.Context) {
+@@ -170,6 +170,7 @@ func (m *MetaClient) Connect(ctx context.Context) {
  		return
  	}
  	defer m.connectLock.Unlock()
@@ -11,10 +11,10 @@ index c3a081b..7b84aa3 100644
  }
  
 diff --git a/pkg/connector/history.go b/pkg/connector/history.go
-index d5f666d..bcd5e91 100644
+index 9790756..12807e3 100644
 --- a/pkg/connector/history.go
 +++ b/pkg/connector/history.go
-@@ -7,6 +7,7 @@ import (
+@@ -8,6 +8,7 @@ import (
  	"fmt"
  	"slices"
  	"strconv"
@@ -22,7 +22,7 @@ index d5f666d..bcd5e91 100644
  	"time"
  
  	"github.com/rs/zerolog"
-@@ -85,6 +86,101 @@ func (m *MetaClient) queueEncryptedBackfill(ctx context.Context) error {
+@@ -90,6 +91,101 @@ func (m *MetaClient) queueEncryptedBackfill(ctx context.Context) error {
  	return nil
  }
  
@@ -124,17 +124,17 @@ index d5f666d..bcd5e91 100644
  type messengerHistoryCursor struct {
  	Timestamp    int64  `json:"timestamp,omitempty"`
  	OpenThreadID int64  `json:"open_thread_id,omitempty"`
-@@ -97,6 +193,9 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
+@@ -109,6 +205,9 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
  	} else if params.Forward {
- 		return m.fetchEncryptedHistory(ctx, params)
+ 		return m.fetchEncryptedCatchup(ctx, params)
  	}
 +	if ctx.Value(backgroundFillKey{}) != nil {
 +		params.Count = min(params.Count, backgroundFillCount)
 +	}
  	var cursor messengerHistoryCursor
  	if params.Cursor != "" {
- 		if err := json.Unmarshal([]byte(params.Cursor), &cursor); err != nil {
-@@ -113,20 +212,35 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
+ 		if timestamp, err := strconv.ParseInt(string(params.Cursor), 10, 64); err == nil {
+@@ -131,20 +230,35 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
  		}
  		return m.fetchFacebookHistory(ctx, params, openThreadID, &cursor)
  	}

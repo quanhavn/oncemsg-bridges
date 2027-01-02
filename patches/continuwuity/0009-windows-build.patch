@@ -19,7 +19,7 @@ scripts/build-homeserver.sh leaves out there.
   carries over to its arm.
 
 diff --git a/src/core/utils/sys/storage.rs b/src/core/utils/sys/storage.rs
-index b71c34373..1f7caf744 100644
+index b71c3437..1f7caf74 100644
 --- a/src/core/utils/sys/storage.rs
 +++ b/src/core/utils/sys/storage.rs
 @@ -8,7 +8,11 @@
@@ -58,7 +58,7 @@ index b71c34373..1f7caf744 100644
  	format!("/sys/dev/block/{major}:{minor}/").into()
  }
 diff --git a/src/macros/admin.rs b/src/macros/admin.rs
-index 365d593c4..382908dec 100644
+index 365d593c..382908de 100644
 --- a/src/macros/admin.rs
 +++ b/src/macros/admin.rs
 @@ -62,5 +62,9 @@ fn dispatch_arm(v: &Variant) -> Result<TokenStream2> {
@@ -73,10 +73,10 @@ index 365d593c4..382908dec 100644
 +	Ok(quote! { #( #cfgs )* #res })
  }
 diff --git a/src/macros/config.rs b/src/macros/config.rs
-index c2e4818d9..788af1f64 100644
+index 8563ae7d..546b7450 100644
 --- a/src/macros/config.rs
 +++ b/src/macros/config.rs
-@@ -149,7 +149,10 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
+@@ -157,7 +157,10 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
  				}
  			}
  
@@ -88,7 +88,7 @@ index c2e4818d9..788af1f64 100644
  			let name = ident.to_string();
  
  			if display_directive("sensitive") {
-@@ -187,6 +190,15 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
+@@ -195,6 +198,15 @@ fn generate_example(input: &ItemStruct, args: &[Meta], write: bool) -> Result<To
  					writeln!(out, "| {} | {:?} |", #name, self.#ident)?;
  				});
  			}
@@ -105,7 +105,7 @@ index c2e4818d9..788af1f64 100644
  	}
  
 diff --git a/src/router/serve/mod.rs b/src/router/serve/mod.rs
-index 0e86af8f7..1561f539c 100644
+index 0e86af8f..1561f539 100644
 --- a/src/router/serve/mod.rs
 +++ b/src/router/serve/mod.rs
 @@ -29,9 +29,11 @@ pub(super) async fn serve(
@@ -124,7 +124,7 @@ index 0e86af8f7..1561f539c 100644
  		return tls::serve(server, app, handle, addrs).await;
  
 diff --git a/src/service/media/migrations.rs b/src/service/media/migrations.rs
-index 5fd628cd9..a79c1c741 100644
+index 0cb91ea1..bfe72a1b 100644
 --- a/src/service/media/migrations.rs
 +++ b/src/service/media/migrations.rs
 @@ -13,6 +13,13 @@
@@ -169,10 +169,10 @@ index 5fd628cd9..a79c1c741 100644
  
  	if !config.media_compat_file_link && old_exists && old_is_symlink().await {
 diff --git a/src/service/media/mod.rs b/src/service/media/mod.rs
-index f7ab0ef78..3d866cfe9 100644
+index d7021be0..2acce14f 100644
 --- a/src/service/media/mod.rs
 +++ b/src/service/media/mod.rs
-@@ -22,6 +22,12 @@
+@@ -24,6 +24,12 @@
  	fs,
  	io::{AsyncReadExt, AsyncWriteExt, BufReader},
  };
@@ -185,7 +185,7 @@ index f7ab0ef78..3d866cfe9 100644
  
  use self::data::{Data, Metadata};
  pub use self::thumbnail::Dim;
-@@ -371,7 +377,7 @@ async fn create_media_file(&self, key: &[u8]) -> Result<fs::File> {
+@@ -405,7 +411,7 @@ async fn create_media_file(&self, key: &[u8]) -> Result<fs::File> {
  		let file = fs::File::create(&path).await?;
  		if self.services.server.config.media_compat_file_link {
  			let legacy = self.get_media_file_b64(key);

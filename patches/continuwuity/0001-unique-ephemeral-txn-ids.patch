@@ -1,0 +1,49 @@
+Do not drop repeated ephemeral transactions to appservices as replays.
+
+The txn_id of an appservice transaction is a hash of its contents. Typing
+events carry no ID or timestamp, so "typing" sent, stopped and sent again
+gives the same bytes, the same txn_id, and the appservice skips it as a
+replay. Transactions that carry ephemeral events now mix the queue keys into
+the txn_id: unique per event, and unchanged when a transaction is retried.
+
+diff --git a/src/service/sending/sender.rs b/src/service/sending/sender.rs
+index bb6be5f2..910580aa 100644
+--- a/src/service/sending/sender.rs
++++ b/src/service/sending/sender.rs
+@@ -910,11 +910,31 @@ async fn send_events_dest_appservice(
+ 			return Ok(Destination::Appservice(id));
+ 		}
+ 
+-		let txn_hash = calculate_hash(events.iter().filter_map(|e| match e {
+-			| SendingEvent::Edu(b) => Some(&**b),
+-			| SendingEvent::Pdu(b) => Some(b.as_ref()),
+-			| SendingEvent::Flush => None,
+-		}));
++		// Ephemeral events carry no ID of their own: the same typing state
++		// sent twice would hash to the same txn_id, and the appservice would
++		// drop the second transaction as a replay. Mix in the queue keys,
++		// which are unique per queued event and stay the same when this
++		// transaction is retried (the active requests are exactly its events).
++		let queue_keys: Vec<Vec<u8>> = if edu_jsons.is_empty() {
++			Vec::new()
++		} else {
++			self.db
++				.active_requests_for(&Destination::Appservice(id.clone()))
++				.map(|(key, _)| key)
++				.collect()
++				.await
++		};
++
++		let txn_hash = calculate_hash(
++			events
++				.iter()
++				.filter_map(|e| match e {
++					| SendingEvent::Edu(b) => Some(&**b),
++					| SendingEvent::Pdu(b) => Some(b.as_ref()),
++					| SendingEvent::Flush => None,
++				})
++				.chain(queue_keys.iter().map(Vec::as_slice)),
++		);
+ 
+ 		let txn_id = &*URL_SAFE_NO_PAD.encode(txn_hash);
+ 

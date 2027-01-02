@@ -1,5 +1,5 @@
 diff --git a/src/admin/room/commands.rs b/src/admin/room/commands.rs
-index 1cbcf0f21..777641d13 100644
+index 1cbcf0f2..777641d1 100644
 --- a/src/admin/room/commands.rs
 +++ b/src/admin/room/commands.rs
 @@ -77,17 +77,34 @@ pub(super) async fn list_rooms(
@@ -47,7 +47,7 @@ index 1cbcf0f21..777641d13 100644
  
  	pub(super) async fn exists(&self, room_id: OwnedRoomId) -> Result {
 diff --git a/src/admin/room/mod.rs b/src/admin/room/mod.rs
-index 41dd6a06b..84e03b966 100644
+index 41dd6a06..84e03b96 100644
 --- a/src/admin/room/mod.rs
 +++ b/src/admin/room/mod.rs
 @@ -61,12 +61,14 @@ pub enum RoomCommand {

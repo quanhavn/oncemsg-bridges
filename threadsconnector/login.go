@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -33,8 +34,8 @@ const (
 )
 
 var loginFlowCookies = bridgev2.LoginFlow{
-	Name:        "Cookies",
-	Description: "Log in with cookies from threads.com",
+	Name:        l10n.Unlocalized("Cookies"),
+	Description: l10n.Unlocalized("Log in with cookies from threads.com"),
 	ID:          FlowIDCookies,
 }
 
@@ -76,7 +77,7 @@ func (l *CookieLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeCookies,
 		StepID:       LoginStepIDCookies,
-		Instructions: "Log in to threads.com, then enter a JSON object with its cookies, or a cURL command copied from browser devtools.",
+		Instructions: l10n.Unlocalized("Log in to threads.com, then enter a JSON object with its cookies, or a cURL command copied from browser devtools."),
 		CookiesParams: &bridgev2.LoginCookiesParams{
 			URL: threadsmeow.Endpoints["login"],
 			Fields: append(
@@ -104,7 +105,7 @@ func (l *CookieLogin) SubmitCookies(ctx context.Context, strCookies map[string]s
 	}
 
 	log := l.User.Log.With().Str("component", "threadsmeow").Logger()
-	client, err := l.Main.newClient(log, c, 0, time.Time{}, nil)
+	client, err := l.Main.newClient(ctx, log, c, 0, time.Time{}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +148,7 @@ func (l *CookieLogin) SubmitCookies(ctx context.Context, strCookies map[string]s
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: fmt.Sprintf("Logged in as %s", remoteName(viewer)),
+		Instructions: l10n.Unlocalized("Logged in as " + remoteName(viewer)),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,
@@ -193,7 +194,7 @@ func loginError(err error) error {
 }
 
 func (tc *ThreadsConnector) newClient(
-	log zerolog.Logger, c *cookies.Cookies, seqID int64, seqTS time.Time, handler threadsmeow.EventHandler,
+	ctx context.Context, log zerolog.Logger, c *cookies.Cookies, seqID int64, seqTS time.Time, handler threadsmeow.EventHandler,
 ) (*threadsmeow.Client, error) {
 	c.Platform = types.Instagram
 	client := threadsmeow.NewClient(threadsmeow.ClientParams{
@@ -206,10 +207,10 @@ func (tc *ThreadsConnector) newClient(
 	})
 	if tc.Config.Proxy != "" {
 		proxy := tc.Config.Proxy
-		client.GetHTTP().GetNewProxy = func(reason string) (string, error) {
+		client.GetHTTP().GetNewProxy = func(ctx context.Context, reason string) (string, error) {
 			return proxy, nil
 		}
-		if !client.GetHTTP().UpdateProxy("init") {
+		if !client.GetHTTP().UpdateProxy(ctx, "init") {
 			return nil, fmt.Errorf("failed to set proxy")
 		}
 	}

@@ -12,7 +12,7 @@ that the app shows on the message. Like Synapse, keep the fields the spec
 does not define; `redacts` and `reason` keep the values the route sets.
 
 diff --git a/src/api/client/redact.rs b/src/api/client/redact.rs
-index 540e3c0a6..29080c003 100644
+index 540e3c0a..29080c00 100644
 --- a/src/api/client/redact.rs
 +++ b/src/api/client/redact.rs
 @@ -1,8 +1,10 @@

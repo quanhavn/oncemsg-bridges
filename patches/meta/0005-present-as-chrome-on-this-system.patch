@@ -1,3 +1,23 @@
+diff --git a/pkg/connector/login.go b/pkg/connector/login.go
+index 2d2b6da..bae3f6a 100644
+--- a/pkg/connector/login.go
++++ b/pkg/connector/login.go
+@@ -200,6 +200,7 @@ func facebookCookieStep(stepID string, instructions l10n.Message) *bridgev2.Logi
+ 		Instructions: instructions,
+ 		CookiesParams: &bridgev2.LoginCookiesParams{
+ 			URL:               "https://www.facebook.com/",
++			UserAgent:         useragent.UserAgent, // the session goes on as this browser
+ 			UserAgentHints:    []bridgev2.UserAgentHint{bridgev2.UserAgentHintDesktop},
+ 			Fields:            cookieListToFields(cookies.FBRequiredCookies, "facebook.com"),
+ 			WaitForURLPattern: facebookCookiesWaitForURLPattern,
+@@ -215,6 +216,7 @@ func messengerCookieStep(stepID string, instructions l10n.Message) *bridgev2.Log
+ 		Instructions: instructions,
+ 		CookiesParams: &bridgev2.LoginCookiesParams{
+ 			URL:               "https://www.messenger.com/?no_redirect=true",
++			UserAgent:         useragent.UserAgent, // the session goes on as this browser
+ 			UserAgentHints:    []bridgev2.UserAgentHint{bridgev2.UserAgentHintDesktop},
+ 			Fields:            cookieListToFields(cookies.FBRequiredCookies, "messenger.com"),
+ 			WaitForURLPattern: "^https://www\\.messenger\\.com/(?:e2ee/)?(?:t/[0-9]+/?)?(?:\\?.*)?$",
 diff --git a/pkg/messagix/useragent/os_darwin.go b/pkg/messagix/useragent/os_darwin.go
 new file mode 100644
 index 0000000..2bac173
@@ -34,21 +54,22 @@ index 0000000..99ae66b
 +const OSName = "Windows"
 +const OSVersion = "19.0.0"
 diff --git a/pkg/messagix/useragent/useragent.go b/pkg/messagix/useragent/useragent.go
-index a220363..4073459 100644
+index e9668ac..a727ae6 100644
 --- a/pkg/messagix/useragent/useragent.go
 +++ b/pkg/messagix/useragent/useragent.go
-@@ -4,11 +4,13 @@ const DPR = "1"
+@@ -4,11 +4,14 @@ const DPR = "1"
  const BrowserName = "Chrome"
- const ChromeVersion = "141"
- const ChromeVersionFull = ChromeVersion + ".0.7390.122"
+ const ChromeVersion = "157"
+ const ChromeVersionFull = ChromeVersion + ".0.8103.78"
 -const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ChromeVersion + ".0.0.0 Safari/537.36"
++
 +// UserAgent is Chrome on the system the bridge runs on (see os_*.go). The
 +// app's sign-in window takes it too, so the session stays with one browser
 +// on one system from sign-in on: Messenger sessions signed in to as Safari
 +// on a Mac and then used as Chrome on Linux were logged out within a day.
 +const UserAgent = "Mozilla/5.0 (" + uaPlatform + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ChromeVersion + ".0.0.0 Safari/537.36"
- const SecCHUserAgent = `"Chromium";v="` + ChromeVersion + `", "Google Chrome";v="` + ChromeVersion + `", "Not-A.Brand";v="99"`
- const SecCHFullVersionList = `"Chromium";v="` + ChromeVersionFull + `", "Google Chrome";v="` + ChromeVersionFull + `", "Not-A.Brand";v="99.0.0.0"`
+ const SecCHUserAgent = `"Not-A.Brand";v="99", "Google Chrome";v="` + ChromeVersion + `", "Chromium";v="` + ChromeVersion + `"`
+ const SecCHFullVersionList = `"Not-A.Brand";v="99.0.0.0", "Google Chrome";v="` + ChromeVersionFull + `", "Chromium";v="` + ChromeVersionFull + `"`
 -const OSName = "Linux"
 -const OSVersion = ""
  const SecCHPlatform = `"` + OSName + `"`

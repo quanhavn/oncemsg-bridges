@@ -1,22 +1,22 @@
 diff --git a/pkg/connector/backfill_e2ee.go b/pkg/connector/backfill_e2ee.go
-index ae1ee69..84e42ae 100644
+index 03ced51..b0ba621 100644
 --- a/pkg/connector/backfill_e2ee.go
 +++ b/pkg/connector/backfill_e2ee.go
-@@ -4,10 +4,13 @@ import (
+@@ -4,11 +4,13 @@ import (
  	"context"
  	"errors"
  	"fmt"
 +	"strconv"
  	"time"
  
-+	"github.com/rs/zerolog"
+ 	"github.com/rs/zerolog"
  	"go.mau.fi/whatsmeow"
  	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
 +	"go.mau.fi/whatsmeow/proto/waArmadilloMiTransportAdminMessage"
  	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
  	"go.mau.fi/whatsmeow/proto/waMsgApplication"
  	"go.mau.fi/whatsmeow/types"
-@@ -70,6 +73,17 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+@@ -71,6 +73,17 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
  	if err != nil || parent == nil {
  		return nil, err
  	}
@@ -34,45 +34,16 @@ index ae1ee69..84e42ae 100644
  	type archiveReaction struct {
  		message     *WAMessageEvent
  		timestampMS int64
-@@ -99,7 +113,13 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
- 			continue
- 		}
- 		content := decoded.GetConsumerApplication().GetPayload().GetContent()
--		if reaction := content.GetReactionMessage(); reaction != nil {
-+		if revoke := decoded.GetConsumerApplication().GetPayload().GetApplicationData().GetRevoke(); revoke != nil {
-+			if target := revoke.GetKey().GetID(); target == "" || target == parent.Info.ID {
-+				// Unsent: as the live bridge redacts it, backfill leaves it out.
-+				return nil, nil
-+			}
-+			continue
-+		} else if reaction := content.GetReactionMessage(); reaction != nil {
- 			if target := reaction.GetKey().GetID(); target != "" && target != parent.Info.ID {
- 				return nil, errors.New("archive reaction references a different message")
- 			}
-@@ -123,12 +143,17 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+@@ -137,6 +150,8 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
  		} else if armadillo := decoded.GetArmadillo(); armadillo != nil && (armadillo.GetPayload().GetContent() == nil || armadillo.GetPayload().GetContent().GetRavenActionNotifMessage() != nil) {
  			continue
  		} else {
 +			// Something about the message this code does not know: the
 +			// message itself is still worth showing.
  			consumerPayload := decoded.GetConsumerApplication().GetPayload()
--			return nil, fmt.Errorf(
--				"unsupported Messenger archive supplemental (message %T, payload %T, content %T, application data %T, armadillo content %T)",
--				decoded.Message, consumerPayload.GetPayload(), content.GetContent(), consumerPayload.GetApplicationData().GetApplicationContent(),
--				decoded.GetArmadillo().GetPayload().GetContent().GetContent(),
--			)
-+			zerolog.Ctx(ctx).Warn().
-+				Str("message_id", parent.Info.ID).
-+				Type("message_type", decoded.Message).
-+				Type("payload_type", consumerPayload.GetPayload()).
-+				Type("content_type", content.GetContent()).
-+				Type("application_data_type", consumerPayload.GetApplicationData().GetApplicationContent()).
-+				Type("armadillo_content_type", decoded.GetArmadillo().GetPayload().GetContent().GetContent()).
-+				Msg("Ignoring unsupported Messenger archive supplemental")
- 		}
- 	}
- 	if latestEdit != nil {
-@@ -186,3 +211,24 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
+ 			log.Warn().
+ 				Str("supplemental_key", key).
+@@ -214,3 +229,24 @@ func (m *MetaClient) convertArchiveMessage(ctx context.Context, portal *bridgev2
  	}
  	return result, nil
  }
@@ -98,10 +69,10 @@ index ae1ee69..84e42ae 100644
 +	}, nil
 +}
 diff --git a/pkg/msgconv/from-whatsapp.go b/pkg/msgconv/from-whatsapp.go
-index 9018710..34ffcd0 100644
+index 7fd46d5..a974214 100644
 --- a/pkg/msgconv/from-whatsapp.go
 +++ b/pkg/msgconv/from-whatsapp.go
-@@ -485,31 +485,11 @@ func (mc *MessageConverter) waConsumerToMatrix(ctx context.Context, rawContent *
+@@ -529,31 +529,11 @@ func (mc *MessageConverter) waConsumerToMatrix(ctx context.Context, rawContent *
  				GeoURI:  fmt.Sprintf("geo:%f,%f", content.LiveLocationMessage.GetLocation().GetDegreesLatitude(), content.LiveLocationMessage.GetLocation().GetDegreesLongitude()),
  			},
  		})
@@ -137,7 +108,7 @@ index 9018710..34ffcd0 100644
  	}
  	return
  }
-@@ -611,6 +591,9 @@ func (mc *MessageConverter) waExternalLinkShareToMatrix(ctx context.Context, con
+@@ -655,6 +635,9 @@ func (mc *MessageConverter) waExternalLinkShareToMatrix(ctx context.Context, con
  }
  
  func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context, content *waArmadilloXMA.ExtendedContentMessage) (parts []*bridgev2.ConvertedMessagePart) {
@@ -147,7 +118,7 @@ index 9018710..34ffcd0 100644
  	body := content.GetMessageText()
  	nativeURL := ""
  	for _, cta := range content.GetCtas() {
-@@ -632,6 +615,10 @@ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context
+@@ -676,6 +659,10 @@ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context
  	}
  	msgtype := event.MsgText
  	if body == "" {
@@ -158,7 +129,7 @@ index 9018710..34ffcd0 100644
  		body = fmt.Sprintf("Unsupported message\n\nPlease open in the %s", appName(ctx))
  		msgtype = event.MsgNotice
  	}
-@@ -711,13 +698,7 @@ func (mc *MessageConverter) waRavenMessageToMatrix(ctx context.Context, message
+@@ -755,13 +742,7 @@ func (mc *MessageConverter) waRavenMessageToMatrix(ctx context.Context, message
  		addVideoMetadata(converted, video.GetAncillary())
  		return converted, nil
  	default:
@@ -173,9 +144,9 @@ index 9018710..34ffcd0 100644
  	}
  }
  
-@@ -768,27 +749,19 @@ func (mc *MessageConverter) waArmadilloToMatrix(ctx context.Context, rawContent
- 	case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:
- 		return mc.waArmadilloGalleryToMatrix(ctx, content.ImageGalleryMessage), nil
+@@ -824,27 +805,19 @@ func (mc *MessageConverter) waArmadilloToMatrix(ctx context.Context, rawContent
+ 			},
+ 		})
  	default:
 -		zerolog.Ctx(ctx).Warn().Type("content_type", content).Msg("Unrecognized armadillo content type")
 -		parts = append(parts, &bridgev2.ConvertedMessagePart{
@@ -209,7 +180,7 @@ index 9018710..34ffcd0 100644
  }
  
  func (mc *MessageConverter) WhatsAppToMatrix(
-@@ -884,13 +857,7 @@ func (mc *MessageConverter) WhatsAppToMatrix(
+@@ -944,13 +917,7 @@ func (mc *MessageConverter) WhatsAppToMatrix(
  				DontBridge: dontBridge,
  			}}
  		} else {
@@ -226,13 +197,13 @@ index 9018710..34ffcd0 100644
  	if qm := evt.FBApplication.GetMetadata().GetQuotedMessage(); qm != nil {
 diff --git a/pkg/msgconv/oncemsg.go b/pkg/msgconv/oncemsg.go
 new file mode 100644
-index 0000000..d69acdd
+index 0000000..d8d89ee
 --- /dev/null
 +++ b/pkg/msgconv/oncemsg.go
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,800 @@
 +// OnceMsg additions to mautrix-meta: end-to-end encrypted Messenger (and
 +// Instagram) messages that upstream showed as "Unsupported message (<Go
-+// type>)": replies to notes, the like sticker, screenshots, payments, polls,
++// type>)": replies to notes, the like sticker, payments, polls,
 +// contacts, calls, XMAs sent with a SEAR id, and the admin messages of the
 +// encrypted history archive (theme, nicknames, group name, members, pins...).
 +
@@ -349,12 +320,6 @@ index 0000000..d69acdd
 +	case *waArmadilloApplication.Armadillo_Content_CommonSticker_:
 +		// The like button: the emoji, as in unencrypted chats.
 +		return one(messagePart(event.MsgText, "👍")), nil, true
-+	case *waArmadilloApplication.Armadillo_Content_ScreenshotAction_:
-+		body := "took a screenshot"
-+		if content.ScreenshotAction.GetScreenshotType() == waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREEN_RECORDING {
-+			body = "recorded the screen"
-+		}
-+		return one(messagePart(event.MsgEmote, body)), nil, true
 +	case *waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_:
 +		notif := content.RavenActionNotifMessage
 +		if notif.GetActionType() == waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_SCREENSHOT {
@@ -1038,10 +1003,10 @@ index 0000000..d69acdd
 +}
 diff --git a/pkg/msgconv/oncemsg_test.go b/pkg/msgconv/oncemsg_test.go
 new file mode 100644
-index 0000000..fb0e53f
+index 0000000..33251b0
 --- /dev/null
 +++ b/pkg/msgconv/oncemsg_test.go
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,323 @@
 +package msgconv
 +
 +import (
@@ -1129,12 +1094,6 @@ index 0000000..fb0e53f
 +		{"like", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_CommonSticker_{
 +			CommonSticker: &waArmadilloApplication.Armadillo_Content_CommonSticker{StickerType: waArmadilloApplication.Armadillo_Content_CommonSticker_SMALL_LIKE.Enum()},
 +		}}, event.MsgText, "👍", false, false},
-+		{"screenshot", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_ScreenshotAction_{
-+			ScreenshotAction: &waArmadilloApplication.Armadillo_Content_ScreenshotAction{ScreenshotType: waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREENSHOT_IMAGE.Enum()},
-+		}}, event.MsgEmote, "took a screenshot", false, false},
-+		{"screen recording", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_ScreenshotAction_{
-+			ScreenshotAction: &waArmadilloApplication.Armadillo_Content_ScreenshotAction{ScreenshotType: waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREEN_RECORDING.Enum()},
-+		}}, event.MsgEmote, "recorded the screen", false, false},
 +		{"raven screenshot", &waArmadilloApplication.Armadillo_Content{Content: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_{
 +			RavenActionNotifMessage: &waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage{Key: key, ActionType: waArmadilloApplication.Armadillo_Content_RavenActionNotifMessage_SCREENSHOT.Enum()},
 +		}}, event.MsgEmote, "took a screenshot of a disappearing message", false, true},

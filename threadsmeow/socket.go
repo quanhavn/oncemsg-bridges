@@ -62,15 +62,15 @@ func (c *Client) getSocketOptions() dgw.SocketOptions {
 		AppID:      c.appID(),
 		UserID:     c.viewer.Load().FBID.String(),
 		DeviceID:   c.getDeviceID(),
-		OnConnect: func(ctx context.Context, fatalError func(error)) error {
+		OnConnect: func(ctx context.Context, sock *dgw.Socket, fatalError func(error)) error {
 			payload, err := c.makeStreamInitPayload(c.socketRetries)
 			if err != nil {
 				return err
 			}
-			_, err = c.socket.Load().EstablishStream(ctx, dgw.StreamInit{
+			_, err = sock.EstablishStream(ctx, dgw.StreamInit{
 				InitPayload:  payload,
 				FrameHandler: c.handleDataFrame,
-				OnClose: func() {
+				OnClose: func(dgw.EndOfDataReason) {
 					go func() {
 						// Let other errors take priority over this one.
 						time.Sleep(3 * time.Second)

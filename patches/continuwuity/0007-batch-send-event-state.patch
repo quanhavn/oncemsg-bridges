@@ -1,23 +1,8 @@
---- a/src/service/rooms/timeline/backfill.rs
-+++ b/src/service/rooms/timeline/backfill.rs
-@@ -459,6 +459,14 @@
- 				.short
- 				.get_or_create_shorteventid(&pdu.event_id)
- 				.await;
-+
-+			// Record the room state at this event, as a normal append does.
-+			// /sync looks up the state at the first event after the client's
-+			// last sync; without it the whole room is left out of that sync
-+			// and the client never receives these messages.
-+			if pdu.state_key.is_none() {
-+				self.services.state.append_to_state(&pdu, room_id).await?;
-+			}
- 
- 			let (pdu_id, count_for_rel) = if use_forward {
- 				let c = self.services.globals.next_count()?;
+diff --git a/src/api/client/sync/v3/joined.rs b/src/api/client/sync/v3/joined.rs
+index 536dc2a9..2c414f63 100644
 --- a/src/api/client/sync/v3/joined.rs
 +++ b/src/api/client/sync/v3/joined.rs
-@@ -471,31 +471,34 @@ async fn fetch_shortstatehashes(
+@@ -459,31 +459,34 @@ async fn fetch_shortstatehashes(
  					.ignore_err();
  			}
  
@@ -77,3 +62,22 @@
  			}
  		}))
  		.await
+diff --git a/src/service/rooms/timeline/backfill.rs b/src/service/rooms/timeline/backfill.rs
+index 2f89f04a..0af2997a 100644
+--- a/src/service/rooms/timeline/backfill.rs
++++ b/src/service/rooms/timeline/backfill.rs
+@@ -454,6 +454,14 @@ pub async fn batch_send_events(
+ 				.get_or_create_shorteventid(&pdu.event_id)
+ 				.await;
+ 
++			// Record the room state at this event, as a normal append does.
++			// /sync looks up the state at the first event after the client's
++			// last sync; without it the whole room is left out of that sync
++			// and the client never receives these messages.
++			if pdu.state_key.is_none() {
++				self.services.state.append_to_state(&pdu, room_id).await?;
++			}
++
+ 			let (pdu_id, count_for_rel) = if use_forward {
+ 				let c = self.services.globals.next_count()?;
+ 				let count = PduCount::Normal(c);

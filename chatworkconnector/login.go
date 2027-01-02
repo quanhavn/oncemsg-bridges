@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -85,13 +86,13 @@ var (
 
 var (
 	loginFlowWeb = bridgev2.LoginFlow{
-		Name:        "chatwork.com",
-		Description: "Sign in on chatwork.com in a browser window",
+		Name:        l10n.Unlocalized("chatwork.com"),
+		Description: l10n.Unlocalized("Sign in on chatwork.com in a browser window"),
 		ID:          FlowIDWeb,
 	}
 	loginFlowToken = bridgev2.LoginFlow{
-		Name:        "API token",
-		Description: "Log in with the API token from your Chatwork settings. Messages arrive by polling, and there are no reactions.",
+		Name:        l10n.Unlocalized("API token"),
+		Description: l10n.Unlocalized("Log in with the API token from your Chatwork settings. Messages arrive by polling, and there are no reactions."),
 		ID:          FlowIDToken,
 	}
 )
@@ -123,7 +124,7 @@ func (l *WebLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeCookies,
 		StepID:       LoginStepIDCookies,
-		Instructions: "Sign in on chatwork.com, then enter a JSON object with the cookies of www.chatwork.com.",
+		Instructions: l10n.Unlocalized("Sign in on chatwork.com, then enter a JSON object with the cookies of www.chatwork.com."),
 		CookiesParams: &bridgev2.LoginCookiesParams{
 			URL:       LoginURL,
 			UserAgent: chatworkweb.UserAgent,
@@ -196,7 +197,7 @@ func completeStep(ul *bridgev2.UserLogin, name string) *bridgev2.LoginStep {
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: fmt.Sprintf("Logged in as %s", name),
+		Instructions: l10n.Unlocalized("Logged in as " + name),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,
@@ -226,15 +227,15 @@ func (l *TokenLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return &bridgev2.LoginStep{
 		Type:   bridgev2.LoginStepTypeUserInput,
 		StepID: LoginStepIDToken,
-		Instructions: "Open Chatwork, go to Settings > API Token (" + TokenPageURL + "), " +
+		Instructions: l10n.Unlocalized("Open Chatwork, go to Settings > API Token (" + TokenPageURL + "), " +
 			"enter your password to show the token, and paste it here. " +
-			"On Business and Enterprise plans an organization admin has to approve API use first (" + APIRequestURL + ").",
+			"On Business and Enterprise plans an organization admin has to approve API use first (" + APIRequestURL + ")."),
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
 				Type:        bridgev2.LoginInputFieldTypeToken,
 				ID:          LoginFieldToken,
-				Name:        "API token",
-				Description: "The API token from Chatwork's settings",
+				Name:        l10n.Unlocalized("API token"),
+				Description: l10n.Unlocalized("The API token from Chatwork's settings"),
 				Validate:    validateToken,
 			}},
 		},

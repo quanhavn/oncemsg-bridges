@@ -1,0 +1,201 @@
+diff --git a/bridgev2/backfillturns.go b/bridgev2/backfillturns.go
+new file mode 100644
+index 0000000..9d0b99b
+--- /dev/null
++++ b/bridgev2/backfillturns.go
+@@ -0,0 +1,56 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++package bridgev2
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++// forwardFetchesPerLogin is how many chats of one account fetch their history
++// from the network at the same time. Every chat is handled on its own, so an
++// account with hundreds of chats would otherwise ask for all of them at once
++// right after connecting, which networks rate limit or take for abuse.
++const forwardFetchesPerLogin = 4
++
++// forwardFetchHold is how long a fetch can keep its turn: one still waiting
++// for the network after this lets the next chat start, so a few slow chats
++// don't hold up all the others, along with their new messages.
++var forwardFetchHold = 5 * time.Second
++
++type forwardFetchKey struct {
++	bridge *Bridge
++	login  networkid.UserLoginID
++}
++
++var forwardFetchTurns sync.Map // forwardFetchKey -> chan struct{}
++
++// fetchInTurn fetches history once one of the account's turns is free. It is
++// for history fetched without anyone asking (a new chat, catching up); the
++// older page a person scrolled to does not wait here. The turn ends with the
++// fetch, or after forwardFetchHold: writing the messages to Matrix is not part
++// of it.
++func fetchInTurn(ctx context.Context, source *UserLogin, api BackfillingNetworkAPI, params FetchMessagesParams) (*FetchMessagesResponse, error) {
++	val, _ := forwardFetchTurns.LoadOrStore(forwardFetchKey{source.Bridge, source.ID}, make(chan struct{}, forwardFetchesPerLogin))
++	turns := val.(chan struct{})
++	var deleted <-chan struct{}
++	if params.Portal != nil && params.Portal.backgroundCtx != nil {
++		deleted = params.Portal.backgroundCtx.Done()
++	}
++	select {
++	case turns <- struct{}{}:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-deleted:
++		return nil, params.Portal.backgroundCtx.Err()
++	}
++	release := sync.OnceFunc(func() { <-turns })
++	defer release()
++	defer time.AfterFunc(forwardFetchHold, release).Stop()
++	return api.FetchMessages(ctx, params)
++}
+diff --git a/bridgev2/backfillturns_test.go b/bridgev2/backfillturns_test.go
+new file mode 100644
+index 0000000..2a29837
+--- /dev/null
++++ b/bridgev2/backfillturns_test.go
+@@ -0,0 +1,119 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++package bridgev2
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++type slowHistory struct {
++	NetworkAPI
++	running, most, total atomic.Int32
++	hold                 chan struct{}
++	panics               bool
++}
++
++func (s *slowHistory) FetchMessages(context.Context, FetchMessagesParams) (*FetchMessagesResponse, error) {
++	now := s.running.Add(1)
++	defer s.running.Add(-1)
++	for most := s.most.Load(); now > most && !s.most.CompareAndSwap(most, now); most = s.most.Load() {
++	}
++	s.total.Add(1)
++	if s.panics {
++		panic("history")
++	}
++	if s.hold != nil {
++		<-s.hold
++	} else {
++		time.Sleep(time.Millisecond)
++	}
++	return &FetchMessagesResponse{}, nil
++}
++
++func loginFor(br *Bridge, id string) *UserLogin {
++	return &UserLogin{Bridge: br, UserLogin: &database.UserLogin{ID: networkid.UserLoginID(id)}}
++}
++
++func TestFetchInTurn(t *testing.T) {
++	login, api := loginFor(&Bridge{}, "a"), &slowHistory{}
++	var wg sync.WaitGroup
++	for range 300 {
++		wg.Go(func() { _, _ = fetchInTurn(context.Background(), login, api, FetchMessagesParams{}) })
++	}
++	wg.Wait()
++	if api.total.Load() != 300 || api.most.Load() != forwardFetchesPerLogin {
++		t.Fatalf("%d chats fetched, %d at once", api.total.Load(), api.most.Load())
++	}
++}
++
++func TestFetchInTurnPerLogin(t *testing.T) {
++	br := &Bridge{}
++	busy := &slowHistory{hold: make(chan struct{})}
++	var wg sync.WaitGroup
++	for range forwardFetchesPerLogin {
++		wg.Go(func() { _, _ = fetchInTurn(context.Background(), loginFor(br, "a"), busy, FetchMessagesParams{}) })
++	}
++	for busy.running.Load() < forwardFetchesPerLogin {
++		time.Sleep(time.Millisecond)
++	}
++	// Another account, and the same id on another bridge, have their own turns.
++	for _, other := range []*UserLogin{loginFor(br, "b"), loginFor(&Bridge{}, "a")} {
++		if _, err := fetchInTurn(context.Background(), other, &slowHistory{}, FetchMessagesParams{}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// A chat that goes away while waiting stops waiting.
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := fetchInTurn(ctx, loginFor(br, "a"), busy, FetchMessagesParams{}); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	if _, err := fetchInTurn(context.Background(), loginFor(br, "a"), busy, FetchMessagesParams{Portal: &Portal{backgroundCtx: ctx}}); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	close(busy.hold)
++	wg.Wait()
++}
++
++func TestFetchInTurnPanic(t *testing.T) {
++	login := loginFor(&Bridge{}, "a")
++	for range forwardFetchesPerLogin * 2 {
++		func() {
++			defer func() { _ = recover() }()
++			_, _ = fetchInTurn(context.Background(), login, &slowHistory{panics: true}, FetchMessagesParams{})
++		}()
++	}
++}
++
++func TestFetchInTurnSlow(t *testing.T) {
++	defer func(hold time.Duration) { forwardFetchHold = hold }(forwardFetchHold)
++	forwardFetchHold = 10 * time.Millisecond
++	login, stuck := loginFor(&Bridge{}, "a"), &slowHistory{hold: make(chan struct{})}
++	var wg sync.WaitGroup
++	for range forwardFetchesPerLogin {
++		wg.Go(func() { _, _ = fetchInTurn(context.Background(), login, stuck, FetchMessagesParams{}) })
++	}
++	for stuck.running.Load() < forwardFetchesPerLogin {
++		time.Sleep(time.Millisecond)
++	}
++	if _, err := fetchInTurn(context.Background(), login, &slowHistory{}, FetchMessagesParams{}); err != nil {
++		t.Fatal(err)
++	}
++	close(stuck.hold)
++	wg.Wait()
++	// The turns given up early are not given back twice.
++	val, _ := forwardFetchTurns.Load(forwardFetchKey{login.Bridge, login.ID})
++	if held := len(val.(chan struct{})); held != 0 {
++		t.Fatalf("%d turns still held", held)
++	}
++}
+diff --git a/bridgev2/portalbackfill.go b/bridgev2/portalbackfill.go
+index a1b69e4..919791b 100644
+--- a/bridgev2/portalbackfill.go
++++ b/bridgev2/portalbackfill.go
+@@ -58,3 +58,3 @@ func (portal *Portal) doForwardBackfill(ctx context.Context, source *UserLogin,
+ 	log.Info().Str("latest_message_id", latestMessageID).Msg("Fetching messages for forward backfill")
+-	resp, err := api.FetchMessages(ctx, FetchMessagesParams{
++	resp, err := fetchInTurn(ctx, source, api, FetchMessagesParams{
+ 		Portal:        portal,
+@@ -302,3 +302,3 @@ func (portal *Portal) fetchThreadBackfill(ctx context.Context, source *UserLogin
+ 	log := zerolog.Ctx(ctx)
+-	resp, err := source.Client.(BackfillingNetworkAPI).FetchMessages(ctx, FetchMessagesParams{
++	resp, err := fetchInTurn(ctx, source, source.Client.(BackfillingNetworkAPI), FetchMessagesParams{
+ 		Portal:        portal,

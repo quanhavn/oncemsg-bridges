@@ -1,18 +1,19 @@
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index 096ad51..0831324 100644
+index f16deca..65804b1 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -167,6 +167,9 @@ type SlackClient struct {
- 	userGroupInfoCacheLock sync.Mutex
- 	lastReadCache          map[string]string
- 	lastReadCacheLock      sync.Mutex
+@@ -184,6 +184,10 @@ type SlackClient struct {
+ 
+ 	nonAssistantThreads      *exsync.Set[string]
+ 	unpostedAssistantThreads *exsync.Set[string]
++
 +	// When each channel last changed, thread replies included (see threadcatchup.go).
 +	channelActivity   map[string]string
 +	threadCatchUpLock sync.Mutex
  }
  
  var (
-@@ -567,20 +570,16 @@ func (s *SlackClient) getLatestMessageIDs(ctx context.Context) map[string]string
+@@ -605,20 +609,16 @@ func (s *SlackClient) getLatestMessageIDs(ctx context.Context) map[string]string
  	}
  	latestMessageIDs := make(map[string]string, len(clientCounts.Channels)+len(clientCounts.MpIMs)+len(clientCounts.IMs))
  	lastReadCache := make(map[string]string, len(clientCounts.Channels)+len(clientCounts.MpIMs)+len(clientCounts.IMs))
@@ -38,7 +39,7 @@ index 096ad51..0831324 100644
  	s.lastReadCacheLock.Unlock()
  	return latestMessageIDs
  }
-@@ -638,6 +637,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
+@@ -676,6 +676,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
  	for _, up := range userPortals {
  		existingPortals[up.Portal] = struct{}{}
  	}
@@ -48,7 +49,7 @@ index 096ad51..0831324 100644
  	if !prefetched {
  		token := s.UserLogin.Metadata.(*slackid.UserLoginMetadata).Token
  		if !s.Main.Config.DMOnly && s.IsRealUser && (strings.HasPrefix(token, "xoxs-") || s.Main.Config.Backfill.ConversationCount == -1) {
-@@ -735,9 +737,11 @@ func (s *SlackClient) catchUpAfterReconnect(ctx context.Context) {
+@@ -773,9 +776,11 @@ func (s *SlackClient) catchUpAfterReconnect(ctx context.Context) {
  		return
  	}
  	log.Debug().Int("portal_count", len(userPortals)).Msg("Checking portals for messages missed during reconnect")

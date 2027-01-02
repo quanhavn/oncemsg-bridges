@@ -88,7 +88,7 @@ func networkIDs() []string {
 }
 
 // depVersion returns the version of a module compiled into this binary,
-// e.g. "v0.2611.0" for go.mau.fi/mautrix-whatsapp.
+// e.g. "v0.2612.0" for go.mau.fi/mautrix-whatsapp.
 func depVersion(module string) string {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {

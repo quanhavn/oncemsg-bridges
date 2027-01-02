@@ -85,7 +85,7 @@ Status lines on stdout, prefixed with `@oncemsg `:
 ```
 @oncemsg {"event":"host_ready"}
 @oncemsg {"event":"starting","id":"whatsapp"}
-@oncemsg {"event":"running","id":"whatsapp","version":"v0.2611.0"}
+@oncemsg {"event":"running","id":"whatsapp","version":"v0.2612.0"}
 @oncemsg {"event":"failed","id":"telegram","error":"..."}
 @oncemsg {"event":"stopped","id":"whatsapp"}
 ```
@@ -125,6 +125,7 @@ OnceMsg builds some upstream code with small fixes on top. Every patch it ships 
 
 | directory | applied to | upstream version |
 |---|---|---|
+| `patches/mautrix-go/` | [mautrix/go](https://github.com/mautrix/go) (MPL-2.0), linked into this binary and into `matrix-line` | the version in `go.mod`; build with `go mod edit -replace maunium.net/go/mautrix=<patched checkout>` (for `matrix-line`, the version in its own `go.mod`) |
 | `patches/meta/` | [mautrix/meta](https://github.com/mautrix/meta), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-meta=<patched checkout>` |
 | `patches/slack/` | [mautrix/slack](https://github.com/mautrix/slack), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-slack=<patched checkout>` |
 | `patches/telegram/` | [mautrix/telegram](https://github.com/mautrix/telegram), linked into this binary | the version in `go.mod`; build with `go mod edit -replace go.mau.fi/mautrix-telegram=<patched checkout>` |

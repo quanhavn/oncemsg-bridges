@@ -14,16 +14,16 @@ won. The other room kept its state event under an ID that lookups by
   whose join landed under the lost ID gets 403 from createRoom.
 
 Seen as 403s when bridges or a seeding script create many rooms at once;
-one at a time it never happens. Upstream main (2026-11-28) still has it.
+one at a time it never happens. Upstream v26.11.1 still has it.
 
 Fix: on a miss, take a service-wide lock, look again, and only then
 allocate. The lock is only taken for keys that do not exist yet.
 
 diff --git a/src/service/rooms/short/mod.rs b/src/service/rooms/short/mod.rs
-index 53d70fe85..28deabce3 100644
+index 34953228..b345791b 100644
 --- a/src/service/rooms/short/mod.rs
 +++ b/src/service/rooms/short/mod.rs
-@@ -20,6 +20,9 @@
+@@ -17,6 +17,9 @@
  pub struct Service {
  	db: Data,
  	services: Services,
@@ -33,7 +33,7 @@ index 53d70fe85..28deabce3 100644
  }
  
  struct Data {
-@@ -51,6 +54,7 @@ fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
+@@ -48,6 +51,7 @@ fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
  			services: Services {
  				globals: args.depend::<globals::Service>("globals"),
  			},
@@ -41,7 +41,7 @@ index 53d70fe85..28deabce3 100644
  		}))
  	}
  
-@@ -125,6 +129,15 @@ pub async fn get_or_create_shortstatekey(
+@@ -130,6 +134,15 @@ pub async fn get_or_create_shortstatekey(
  			return shortstatekey;
  		}
  

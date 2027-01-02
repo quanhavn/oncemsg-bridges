@@ -12,10 +12,10 @@ index a36334f..f5ba468 100644
  			req.Header.Set("Accept", "image/webp,image/png,image/*;q=0.8,*/*;q=0.5")
  			resp, err := gc.Client.HTTP.Do(req)
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index 68e9a0d..758065e 100644
+index 1154d88..422ff66 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -86,6 +86,7 @@ type GVClient struct {
+@@ -91,6 +91,7 @@ type GVClient struct {
  func (gv *GVConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
  	cookies := login.Metadata.(*UserLoginMetadata).Cookies
  	lgvClient := libgv.NewClient(cookies)
@@ -24,40 +24,40 @@ index 68e9a0d..758065e 100644
  		Main:      gv,
  		Client:    lgvClient,
 diff --git a/pkg/connector/config.go b/pkg/connector/config.go
-index 703ef82..886aebb 100644
+index bcf181a..bba0bee 100644
 --- a/pkg/connector/config.go
 +++ b/pkg/connector/config.go
-@@ -33,6 +33,7 @@ var ExampleConfig string
- type Config struct {
- 	DisplaynameTemplate    string `yaml:"displayname_template"`
- 	InitialThreadSyncCount int    `yaml:"initial_thread_sync_count"`
-+	UserAgent              string `yaml:"user_agent"`
+@@ -35,6 +35,7 @@ type Config struct {
+ 	DisplaynameTemplate    string        `yaml:"displayname_template"`
+ 	InitialThreadSyncCount int           `yaml:"initial_thread_sync_count"`
+ 	ThreadSyncPageDelay    time.Duration `yaml:"thread_sync_page_delay"`
++	UserAgent              string        `yaml:"user_agent"`
  
  	displaynameTemplate *template.Template `yaml:"-"`
  }
-@@ -75,4 +76,5 @@ func (c Config) FormatDisplayname(info *gvproto.Contact, contact *ProcessedConta
- func upgradeConfig(helper up.Helper) {
+@@ -78,4 +79,5 @@ func upgradeConfig(helper up.Helper) {
  	helper.Copy(up.Str, "displayname_template")
  	helper.Copy(up.Int, "initial_thread_sync_count")
+ 	helper.Copy(up.Str|up.Int, "thread_sync_page_delay")
 +	helper.Copy(up.Str|up.Null, "user_agent")
  }
 diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
-index d1ffc72..afbaf76 100644
+index c55642c..4f448cf 100644
 --- a/pkg/connector/example-config.yaml
 +++ b/pkg/connector/example-config.yaml
-@@ -7,3 +7,7 @@ displayname_template: "{{ or .Contact.Name .Name }}"
- # Number of threads to sync when connecting to Google Voice. Threads are fetched in pages of 20.
- # Set to -1 to sync all threads.
+@@ -9,3 +9,7 @@ displayname_template: "{{ or .Contact.Name .Name }}"
  initial_thread_sync_count: 20
+ # How long to wait between pages of older threads.
+ thread_sync_page_delay: 5s
 +# The browser people sign in to Google with, which the bridge then uses the
 +# session as: its user agent. It must be a browser that sends no client hints
 +# (Safari, Firefox). Leave empty to use Chrome on Linux.
 +user_agent:
 diff --git a/pkg/connector/login.go b/pkg/connector/login.go
-index 8008839..4066d5d 100644
+index fe599c8..8421b2f 100644
 --- a/pkg/connector/login.go
 +++ b/pkg/connector/login.go
-@@ -115,6 +115,7 @@ func (gl *GVLogin) Cancel() {}
+@@ -143,6 +143,7 @@ func accountHasVoiceNumber(ctx context.Context, acc *gvproto.RespGetAccount) boo
  
  func (gl *GVLogin) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
  	cli := libgv.NewClient(cookies)
@@ -66,7 +66,7 @@ index 8008839..4066d5d 100644
  	if err != nil {
  		zerolog.Ctx(ctx).Err(err).Msg("Failed to get account")
 diff --git a/pkg/libgv/client.go b/pkg/libgv/client.go
-index b7a66d5..ea05948 100644
+index 1d3e460..3c6385b 100644
 --- a/pkg/libgv/client.go
 +++ b/pkg/libgv/client.go
 @@ -36,6 +36,10 @@ import (
@@ -78,9 +78,9 @@ index b7a66d5..ea05948 100644
 +	// (Safari, Firefox). Empty means UserAgent: Chrome on Linux.
 +	UserAgent string
  
- 	EventHandler func(context.Context, any)
+ 	lpHTTP *http.Client
  
-@@ -51,6 +55,14 @@ func NewClient(cookies map[string]string) *Client {
+@@ -54,6 +58,14 @@ func NewClient(cookies map[string]string) *Client {
  	}
  }
  
@@ -96,18 +96,10 @@ index b7a66d5..ea05948 100644
  	c.cookiesLock.RLock()
  	defer c.cookiesLock.RUnlock()
 diff --git a/pkg/libgv/constants.go b/pkg/libgv/constants.go
-index 4ca1a50..ca42b25 100644
+index 8d6e129..b039e1a 100644
 --- a/pkg/libgv/constants.go
 +++ b/pkg/libgv/constants.go
-@@ -18,6 +18,7 @@ package libgv
- 
- import (
- 	"net/url"
-+	"strings"
- )
- 
- const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-@@ -33,6 +34,23 @@ var ClientDetails = url.Values{
+@@ -34,6 +34,23 @@ var ClientDetails = url.Values{
  	"userAgent":  {UserAgent},
  }.Encode()
  
@@ -132,10 +124,10 @@ index 4ca1a50..ca42b25 100644
  	ContentTypeProtobuf  = "application/x-protobuf"
  	ContentTypePBLite    = "application/json+protobuf"
 diff --git a/pkg/libgv/request.go b/pkg/libgv/request.go
-index 5451bf3..acf3ee4 100644
+index 831f820..a45c4de 100644
 --- a/pkg/libgv/request.go
 +++ b/pkg/libgv/request.go
-@@ -47,14 +47,19 @@ func SAPISIDHash(origin, sapisid string) string {
+@@ -49,16 +49,21 @@ func SAPISIDHash(origin, sapisid string) string {
  }
  
  func (c *Client) prepareHeaders(req *http.Request) {
@@ -152,7 +144,9 @@ index 5451bf3..acf3ee4 100644
 +		clientDetails = MakeClientDetails(c.UserAgent)
 +	}
 +	req.Header.Set("User-Agent", c.GetUserAgent())
- 	req.Header.Set("X-Goog-AuthUser", c.AuthUser)
+ 	if req.URL.Host != AccountsDomain {
+ 		req.Header.Set("X-Goog-AuthUser", c.AuthUser)
+ 	}
  	if req.URL.Host == APIDomain {
  		req.Header.Set("X-Client-Version", ClientVersion)
 -		req.Header.Set("X-ClientDetails", ClientDetails)

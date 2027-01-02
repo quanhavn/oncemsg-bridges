@@ -92,7 +92,7 @@ func (tc *ThreadsConnector) LoadUserLogin(ctx context.Context, login *bridgev2.U
 	}
 	if meta.Cookies != nil {
 		log := login.Log.With().Str("component", "threadsmeow").Logger()
-		client, err := tc.newClient(log, meta.Cookies, meta.SeqID, meta.SeqIDTS.Time, c.handleEvent)
+		client, err := tc.newClient(ctx, log, meta.Cookies, meta.SeqID, meta.SeqIDTS.Time, c.handleEvent)
 		if err != nil {
 			return err
 		}

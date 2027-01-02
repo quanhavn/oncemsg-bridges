@@ -8,124 +8,67 @@ appservice-originated `m.read` receipt back via MSC2409 looks like a fresh
 client read and triggers a redundant read receipt back to the remote network.
 
 diff --git a/src/api/client/read_marker.rs b/src/api/client/read_marker.rs
-index 8b2f4dbc9..ddb611beb 100644
+index aeacd9ad..d44c44d0 100644
 --- a/src/api/client/read_marker.rs
 +++ b/src/api/client/read_marker.rs
-@@ -71,18 +71,23 @@ pub(crate) async fn set_read_marker_route(
- 				)]),
- 			)];
- 
--			services
--				.rooms
--				.read_receipt
--				.readreceipt_update(
--					sender_user,
--					&body.room_id,
--					&ReceiptEvent::new(
--						body.room_id.clone(),
--						ReceiptEventContent::from_iter(receipt_content),
--					),
--				)
--				.await;
-+			let receipt_event = ReceiptEvent::new(
-+				body.room_id.clone(),
-+				ReceiptEventContent::from_iter(receipt_content),
-+			);
-+			if body.identity.is_appservice() {
-+				services
-+					.rooms
-+					.read_receipt
-+					.readreceipt_update_no_appservice(sender_user, &body.room_id, &receipt_event)
-+					.await;
-+			} else {
-+				services
-+					.rooms
-+					.read_receipt
-+					.readreceipt_update(sender_user, &body.room_id, &receipt_event)
-+					.await;
-+			}
+@@ -90,6 +90,7 @@ pub(crate) async fn set_read_marker_route(
+ 						body.room_id.clone(),
+ 						ReceiptEventContent::from_iter(receipt_content),
+ 					),
++					body.identity.is_appservice(),
+ 				)
+ 				.await;
  		}
+@@ -202,6 +203,7 @@ pub(crate) async fn create_receipt_route(
+ 							body.room_id.clone(),
+ 							ReceiptEventContent::from_iter(receipt_content),
+ 						),
++						body.identity.is_appservice(),
+ 					)
+ 					.await;
+ 			},
+diff --git a/src/api/server/send.rs b/src/api/server/send.rs
+index 979fada6..5b2b41be 100644
+--- a/src/api/server/send.rs
++++ b/src/api/server/send.rs
+@@ -593,6 +593,7 @@ async fn handle_edu_receipt_room_user(
+ 				user_id,
+ 				room_id,
+ 				ReceiptEvent::new(room_id.to_owned(), ReceiptEventContent::from_iter(content)),
++				false,
+ 			)
+ 			.await;
  	}
- 
-@@ -170,18 +175,23 @@ pub(crate) async fn create_receipt_route(
- 				)]),
- 			)];
- 
--			services
--				.rooms
--				.read_receipt
--				.readreceipt_update(
--					sender_user,
--					&body.room_id,
--					&ReceiptEvent::new(
--						body.room_id.clone(),
--						ReceiptEventContent::from_iter(receipt_content),
--					),
--				)
--				.await;
-+			let receipt_event = ReceiptEvent::new(
-+				body.room_id.clone(),
-+				ReceiptEventContent::from_iter(receipt_content),
-+			);
-+			if body.identity.is_appservice() {
-+				services
-+					.rooms
-+					.read_receipt
-+					.readreceipt_update_no_appservice(sender_user, &body.room_id, &receipt_event)
-+					.await;
-+			} else {
-+				services
-+					.rooms
-+					.read_receipt
-+					.readreceipt_update(sender_user, &body.room_id, &receipt_event)
-+					.await;
-+			}
- 		},
- 		| create_receipt::v3::ReceiptType::ReadPrivate => {
- 			let count = services
 diff --git a/src/service/rooms/read_receipt/mod.rs b/src/service/rooms/read_receipt/mod.rs
-index 149f9c9d3..5b7a88989 100644
+index 346120d8..62ab3077 100644
 --- a/src/service/rooms/read_receipt/mod.rs
 +++ b/src/service/rooms/read_receipt/mod.rs
-@@ -52,15 +52,16 @@ fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
+@@ -58,18 +58,27 @@ fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
  }
  
  impl Service {
 -	/// Replaces the previous read receipt.
-+	/// Replaces the previous read receipt and pushes it to interested
-+	/// appservices (MSC2409).
++	/// Replaces the previous read receipt. `from_appservice`: an appservice
++	/// posted it (a bridge double-puppeting the user), so it is not pushed back
++	/// to appservices. The receipt routes drop extra fields such as
++	/// `fi.mau.double_puppet_source`, so a bridge would take the echo for the
++	/// user reading the message here.
  	pub async fn readreceipt_update(
  		&self,
  		user_id: &UserId,
  		room_id: &RoomId,
- 		event: &ReceiptEvent,
+ 		event: ReceiptEvent,
++		from_appservice: bool,
  	) {
--		self.db.readreceipt_update(user_id, room_id, event).await;
--		self.services.sync.wake_all_joined(room_id).await;
-+		self.readreceipt_update_no_appservice(user_id, room_id, event)
-+			.await;
- 
- 		// Appservices that want ephemeral events (MSC2409) get the receipt as
- 		// it is; federation reads receipts back from the database instead.
-@@ -72,6 +73,21 @@ pub async fn readreceipt_update(
+ 		if !self.db.readreceipt_update(user_id, room_id, &event).await {
+ 			return;
  		}
- 	}
  
-+	/// Replaces the previous read receipt without pushing it back to
-+	/// appservices (used when an appservice, e.g. double-puppeting, posted the
-+	/// receipt — `create_receipt` drops extra fields like
-+	/// `fi.mau.double_puppet_source`, so echoing it back would look like a
-+	/// client-originated read).
-+	pub async fn readreceipt_update_no_appservice(
-+		&self,
-+		user_id: &UserId,
-+		room_id: &RoomId,
-+		event: &ReceiptEvent,
-+	) {
-+		self.db.readreceipt_update(user_id, room_id, event).await;
-+		self.services.sync.wake_all_joined(room_id).await;
-+	}
+ 		self.services.sync.wake_all_joined(room_id).await;
++		if from_appservice {
++			return;
++		}
 +
- 	/// Gets the latest private read receipt from the user in the room
- 	pub async fn private_read_get(
- 		&self,
+ 		// update appservices
+ 		let edu = EphemeralData::Receipt(event);
+ 		let mut buf = EduBuf::new();

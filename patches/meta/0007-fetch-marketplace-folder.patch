@@ -1,8 +1,8 @@
 diff --git a/pkg/connector/chatinfo.go b/pkg/connector/chatinfo.go
-index 54402aa..fa9abee 100644
+index e37b645..c616a37 100644
 --- a/pkg/connector/chatinfo.go
 +++ b/pkg/connector/chatinfo.go
-@@ -238,7 +238,12 @@ func (m *MetaClient) makeWADirectChatInfo(ctx context.Context, recipient types.J
+@@ -243,7 +243,12 @@ func (m *MetaClient) makeWADirectChatInfo(ctx context.Context, recipient types.J
  }
  
  func (m *MetaClient) wrapChatInfo(tbl table.ThreadInfo) *bridgev2.ChatInfo {
@@ -17,10 +17,10 @@ index 54402aa..fa9abee 100644
  		if tbl.GetThreadName() != "" {
  			chatInfo.Name = ptr.Ptr(tbl.GetThreadName())
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index c9d81f9..f689522 100644
+index 964259a..e7f8af6 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -70,6 +70,7 @@ type MetaClient struct {
+@@ -77,6 +77,7 @@ type MetaClient struct {
  	connectWaiter         *exsync.Event
  	e2eeConnectWaiter     *exsync.Event
  	firstE2EEConnectDone  bool
@@ -29,10 +29,10 @@ index c9d81f9..f689522 100644
  	lastStateSave     time.Time
  	lastStateSaveLock sync.Mutex
 diff --git a/pkg/connector/handlemeta.go b/pkg/connector/handlemeta.go
-index 7bb7123..1e98d2b 100644
+index 44c1ae2..3563bc0 100644
 --- a/pkg/connector/handlemeta.go
 +++ b/pkg/connector/handlemeta.go
-@@ -94,6 +94,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
+@@ -103,6 +103,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
  			log.Debug().Msg("Handling cached initial table")
  			m.parseAndQueueTable(ctx, tbl, true)
  		}
@@ -40,7 +40,7 @@ index 7bb7123..1e98d2b 100644
  		// Start thread backfill in background after initial sync
  		go func() {
  			if err := m.StartThreadBackfill(ctx); err != nil {
-@@ -125,6 +126,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
+@@ -134,6 +135,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
  		m.connectWaiter.Set()
  		m.requestedThreads.Clear()
  		m.retryPendingPolls(ctx)

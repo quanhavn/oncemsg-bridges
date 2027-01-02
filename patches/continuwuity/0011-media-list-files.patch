@@ -9,7 +9,7 @@ it was written (Unix seconds), so files uploaded moments ago are left alone.
 `media delete-list` then deletes the unused ones.
 
 diff --git a/src/admin/media/commands.rs b/src/admin/media/commands.rs
-index ef34b979a..4d7e587de 100644
+index ef34b979..4d7e587d 100644
 --- a/src/admin/media/commands.rs
 +++ b/src/admin/media/commands.rs
 @@ -340,6 +340,18 @@ pub(super) async fn delete_all_from_server(
@@ -32,7 +32,7 @@ index ef34b979a..4d7e587de 100644
  		let mxc: Mxc<'_> = mxc.as_str().try_into()?;
  		let metadata = self.services.media.get_metadata(&mxc).await;
 diff --git a/src/admin/media/mod.rs b/src/admin/media/mod.rs
-index f90c1740e..7a99fafc7 100644
+index f90c1740..7a99fafc 100644
 --- a/src/admin/media/mod.rs
 +++ b/src/admin/media/mod.rs
 @@ -76,6 +76,11 @@ pub enum MediaCommand {
@@ -48,10 +48,10 @@ index f90c1740e..7a99fafc7 100644
  		/// The MXC URL to lookup info for.
  		mxc: OwnedMxcUri,
 diff --git a/src/service/media/mod.rs b/src/service/media/mod.rs
-index 3d866cfe9..8d89522c7 100644
+index 2acce14f..40abd9d9 100644
 --- a/src/service/media/mod.rs
 +++ b/src/service/media/mod.rs
-@@ -235,6 +235,36 @@ pub async fn get_all_mxcs(&self) -> Result<Vec<OwnedMxcUri>> {
+@@ -269,6 +269,36 @@ pub async fn get_all_mxcs(&self) -> Result<Vec<OwnedMxcUri>> {
  		Ok(mxcs)
  	}
  
